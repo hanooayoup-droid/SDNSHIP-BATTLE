@@ -24,6 +24,16 @@ def require_env(name: str) -> str:
     return val
 
 
+def resolve_database_url() -> str:
+    for key in ("DATABASE_URL", "DATABASE_PUBLIC_URL", "POSTGRES_URL"):
+        val = (os.getenv(key) or "").strip()
+        if val:
+            return val
+    raise RuntimeError(
+        "Missing DATABASE_URL (add PostgreSQL in Railway and link DATABASE_URL to worker)"
+    )
+
+
 def safe_ident(name: str, label: str) -> str:
     if not IDENT_RE.match(name):
         raise RuntimeError(f"Unsafe SQL identifier for {label}: {name}")
@@ -33,7 +43,7 @@ def safe_ident(name: str, label: str) -> str:
 DISCORD_TOKEN = require_env("DISCORD_TOKEN")
 CLIENT_ID = (os.getenv("CLIENT_ID") or "").strip()
 GUILD_ID = (os.getenv("GUILD_ID") or "").strip()
-DATABASE_URL = require_env("DATABASE_URL")
+DATABASE_URL = resolve_database_url()
 
 WALLET_TABLE = safe_ident((os.getenv("WALLET_TABLE") or "users").strip(), "WALLET_TABLE")
 WALLET_ID_COL = safe_ident((os.getenv("WALLET_ID_COLUMN") or "user_id").strip(), "WALLET_ID_COLUMN")
