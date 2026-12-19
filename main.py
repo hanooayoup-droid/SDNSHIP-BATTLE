@@ -33,9 +33,7 @@ def resolve_database_url() -> str:
                 .replace("?channel_binding=require&", "?")
                 .replace("?channel_binding=require", "")
             )
-    raise RuntimeError(
-        "Missing DATABASE_URL (add PostgreSQL/Neon and link DATABASE_URL to worker)"
-    )
+    raise RuntimeError("Missing DATABASE_URL (link Neon/PostgreSQL to worker)")
 
 
 def safe_ident(name: str, label: str) -> str:
@@ -67,6 +65,7 @@ THEME = {
     "crimson": 0x5A1E2A,
     "gold": 0xC9A24D,
     "brown": 0x241914,
+    "ivory": 0xF3ECE0,
     "draw": 0x6E5B4F,
     "error": 0x7C1D2B,
 }
@@ -183,6 +182,18 @@ FROM (
         ('مجرة', '🌌', 10000, 'EXCLUSIVE', 'galaxy_nova')
 ) AS v(name, emoji, price, tier, visual_effect)
 WHERE NOT EXISTS (SELECT 1 FROM gifts);
+
+INSERT INTO shop_items (name, category, price, duration_days, requires_approval, is_active)
+SELECT v.name, v.category, v.price, v.duration_days, v.requires_approval, TRUE
+FROM (
+    VALUES
+        ('لقب مميز (7 أيام)', 'EXCLUSIVE', 2000, 7, TRUE),
+        ('لقب مميز (30 يوماً)', 'EXCLUSIVE', 5000, 30, TRUE),
+        ('شارة VIP (7 أيام)', 'EXCLUSIVE', 3000, 7, TRUE),
+        ('شارة VIP (30 يوماً)', 'EXCLUSIVE', 8000, 30, TRUE),
+        ('رتبة موسمية (30 يوماً)', 'EXCLUSIVE', 10000, 30, TRUE)
+) AS v(name, category, price, duration_days, requires_approval)
+WHERE NOT EXISTS (SELECT 1 FROM shop_items);
 """
 
 pool: Optional[asyncpg.Pool] = None
@@ -243,17 +254,23 @@ async def audit(admin_id: int, action: str, payload: Dict[str, Any]) -> None:
         "INSERT INTO admin_audit_logs (admin_id, action, payload) VALUES ($1, $2, $3::jsonb)",
         str(admin_id),
         action,
-        json.dumps(payload),
+        json.dumps(payload, ensure_ascii=False),
     )
 
 
 async def debit_wallet(
-    conn: asyncpg.Connection, key: str, user_id: str, amount: int, entry_type: str, ref_id: str
+    conn: asyncpg.Connection,
+    key: str,
+    user_id: str,
+    amount: int,
+    entry_type: str,
+    ref_type: str,
+    ref_id: str,
 ) -> Tuple[bool, int]:
     ins = await conn.fetchrow(
         """
         INSERT INTO ledger_entries (idempotency_key, user_id, entry_type, amount, ref_type, ref_id)
-        VALUES ($1, $2, $3, $4, 'BATTLE', $5)
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (idempotency_key) DO NOTHING
         RETURNING id
         """,
@@ -261,6 +278,7 @@ async def debit_wallet(
         user_id,
         entry_type,
         -amount,
+        ref_type,
         ref_id,
     )
     if not ins:
@@ -281,12 +299,18 @@ async def debit_wallet(
 
 
 async def credit_wallet(
-    conn: asyncpg.Connection, key: str, user_id: str, amount: int, entry_type: str, ref_id: str
+    conn: asyncpg.Connection,
+    key: str,
+    user_id: str,
+    amount: int,
+    entry_type: str,
+    ref_type: str,
+    ref_id: str,
 ) -> None:
     ins = await conn.fetchrow(
         """
         INSERT INTO ledger_entries (idempotency_key, user_id, entry_type, amount, ref_type, ref_id)
-        VALUES ($1, $2, $3, $4, 'BATTLE', $5)
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (idempotency_key) DO NOTHING
         RETURNING id
         """,
@@ -294,6 +318,7 @@ async def credit_wallet(
         user_id,
         entry_type,
         amount,
+        ref_type,
         ref_id,
     )
     if not ins:
@@ -321,7 +346,7 @@ class SudanshipBot(commands.Bot):
         intents = discord.Intents.default()
         intents.message_content = True
         intents.members = True
-        super().__init__(command_prefix=COMMAND_PREFIX, intents=intents)
+        super().__init__(command_prefix=COMMAND_PREFIX, intents=intents, help_command=None)
 
     async def setup_hook(self) -> None:
         global pool
@@ -385,6 +410,7 @@ class SudanshipBot(commands.Bot):
                                 tx["sender_id"],
                                 int(tx["total_amount"]),
                                 "REFUND",
+                                "BATTLE",
                                 str(battle_id),
                             )
                     elif policy == "SPLIT_POOL" and c_total > 0:
@@ -397,24 +423,27 @@ class SudanshipBot(commands.Bot):
                                     uid,
                                     split_each,
                                     "BATTLE_REWARD",
+                                    "BATTLE",
                                     str(battle_id),
                                 )
                     await conn.execute(
                         "UPDATE battles SET status = 'DRAW', winner_id = NULL, reward_distributed = TRUE WHERE id = $1",
                         battle_id,
                     )
-                    settlement_text = f"🤝 تعادل ({policy})"
+                    settlement_text = f"🤝 تعادل (السياسة: `{policy}`)"
                 else:
                     winner_id = row["challenger_id"] if c_total > o_total else row["opponent_id"]
                     winner_total = max(c_total, o_total)
                     reward = int(winner_total * share)
-                    if reward > 0:
+                    system_cut = winner_total - reward
+                    if reward > 0 and not row["reward_distributed"]:
                         await credit_wallet(
                             conn,
                             f"reward:{battle_id}:{winner_id}",
                             winner_id,
                             reward,
                             "BATTLE_REWARD",
+                            "BATTLE",
                             str(battle_id),
                         )
                     await conn.execute(
@@ -422,7 +451,10 @@ class SudanshipBot(commands.Bot):
                         battle_id,
                         winner_id,
                     )
-                    settlement_text = f"🏆 الفائز: <@{winner_id}> • المكافأة: **{reward:,}**"
+                    settlement_text = (
+                        f"🏆 الفائز: <@{winner_id}> • المكافأة: **{reward:,}** "
+                        f"(حصة النظام: **{system_cut:,}**)"
+                    )
 
                 fresh = dict(await conn.fetchrow("SELECT * FROM battles WHERE id = $1", battle_id))
 
@@ -489,6 +521,10 @@ class SudanshipBot(commands.Bot):
             value=f"الدعم: **{o_total:,}**\nأعلى داعم: {f'<@{top2[0]}> ({top2[1]:,})' if top2 else 'لا يوجد'}",
             inline=True,
         )
+        c_user = self.get_user(int(battle["challenger_id"]))
+        if c_user:
+            embed.set_thumbnail(url=c_user.display_avatar.url)
+        embed.set_footer(text=f"{THEME['brand']} • نظام المواجهات والهدايا")
         return embed
 
     async def update_battle_message(
@@ -666,7 +702,9 @@ class ConfirmGiftView(discord.ui.View):
                 price = int(gift["price"])
                 key = f"gift:{bid}:{uuid.uuid4()}"
                 try:
-                    applied, bal = await debit_wallet(conn, key, str(interaction.user.id), price, "GIFT_SEND", str(bid))
+                    applied, bal = await debit_wallet(
+                        conn, key, str(interaction.user.id), price, "GIFT_SEND", "BATTLE", str(bid)
+                    )
                 except ValueError:
                     await interaction.response.edit_message(content="رصيدك غير كافٍ.", view=None)
                     return
@@ -721,6 +759,25 @@ class ShopView(discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=180)
 
+    @discord.ui.button(label="عرض المنتجات", style=discord.ButtonStyle.secondary)
+    async def list_btn(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        assert pool is not None
+        items = await pool.fetch("SELECT * FROM shop_items WHERE is_active = TRUE ORDER BY price ASC LIMIT 20")
+        lines = [
+            f"• **#{i['id']} {i['name']}** — `{i['category']}` — **{int(i['price']):,}**"
+            for i in items
+        ] or ["المتجر فارغ."]
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @discord.ui.button(label="الهدايا الحصرية", style=discord.ButtonStyle.secondary)
+    async def exclusive_btn(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        assert pool is not None
+        items = await pool.fetch(
+            "SELECT * FROM shop_items WHERE is_active = TRUE AND category = 'EXCLUSIVE' ORDER BY price ASC LIMIT 20"
+        )
+        lines = [f"• **{i['name']}** — **{int(i['price']):,}**" for i in items] or ["لا توجد منتجات حصرية حالياً."]
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
     @discord.ui.button(label="شراء", style=discord.ButtonStyle.success)
     async def buy_btn(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         assert pool is not None
@@ -751,7 +808,9 @@ class ShopView(discord.ui.View):
                         price = int(it["price"])
                         key = f"shop:{c_inter.user.id}:{uuid.uuid4()}"
                         try:
-                            applied, bal = await debit_wallet(conn, key, str(c_inter.user.id), price, "SHOP_BUY", str(item_id))
+                            applied, bal = await debit_wallet(
+                                conn, key, str(c_inter.user.id), price, "SHOP_BUY", "SHOP", str(item_id)
+                            )
                         except ValueError:
                             await c_inter.response.edit_message(content="رصيدك غير كافٍ.", view=None)
                             return
@@ -802,13 +861,35 @@ class ShopView(discord.ui.View):
     @discord.ui.button(label="محفظتي", style=discord.ButtonStyle.primary)
     async def wallet_btn(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         assert pool is not None
-        bal = await pool.fetchval(
-            f"SELECT {WALLET_BAL_COL} FROM {WALLET_TABLE} WHERE {WALLET_ID_COL} = $1",
-            str(interaction.user.id),
+        uid = str(interaction.user.id)
+        bal = int(
+            await pool.fetchval(f"SELECT {WALLET_BAL_COL} FROM {WALLET_TABLE} WHERE {WALLET_ID_COL} = $1", uid) or 0
         )
-        await interaction.response.send_message(f"💼 رصيدك الحالي: **{int(bal or 0):,}**", ephemeral=True)
+        spent = int(
+            await pool.fetchval(
+                "SELECT COALESCE(SUM(-amount),0) FROM ledger_entries WHERE user_id = $1 AND amount < 0", uid
+            )
+            or 0
+        )
+        rewards = int(
+            await pool.fetchval(
+                "SELECT COALESCE(SUM(amount),0) FROM ledger_entries WHERE user_id = $1 AND entry_type = 'BATTLE_REWARD'",
+                uid,
+            )
+            or 0
+        )
+        gifts_recv = int(
+            await pool.fetchval(
+                "SELECT COALESCE(SUM(total_amount),0) FROM gift_transactions WHERE recipient_id = $1", uid
+            )
+            or 0
+        )
+        await interaction.response.send_message(
+            f"💼 رصيدك: **{bal:,}** | المنفق: **{spent:,}** | المكافآت: **{rewards:,}** | الهدايا المستلمة: **{gifts_recv:,}**",
+            ephemeral=True,
+        )
 
-    @discord.ui.button(label="مشترياتي", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="سجل مشترياتي", style=discord.ButtonStyle.secondary)
     async def history_btn(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         assert pool is not None
         rows = await pool.fetch(
@@ -829,15 +910,15 @@ class ShopView(discord.ui.View):
 bot = SudanshipBot()
 
 
-@bot.command(name="battle")
+@bot.command(name="تحدي", aliases=["battle"])
 async def cmd_battle(ctx: commands.Context, opponent: discord.Member = None) -> None:
-    """تحدي عضو آخر: &battle @member"""
+    """بدء مواجهة: &تحدي @عضو"""
     assert pool is not None
     if (await get_setting("system_enabled", "true")) != "true":
         await ctx.reply("النظام متوقف حالياً.")
         return
     if opponent is None or opponent.bot or opponent.id == ctx.author.id:
-        await ctx.reply(f"الاستخدام الصحيح: `{COMMAND_PREFIX}battle @member`")
+        await ctx.reply(f"الاستخدام: `{COMMAND_PREFIX}تحدي @عضو`")
         return
 
     duration = int(await get_setting("battle_duration_sec", str(DEFAULT_DURATION_SEC)))
@@ -873,9 +954,9 @@ async def cmd_battle(ctx: commands.Context, opponent: discord.Member = None) -> 
     )
 
 
-@bot.command(name="shop")
+@bot.command(name="متجر", aliases=["shop"])
 async def cmd_shop(ctx: commands.Context) -> None:
-    """فتح المتجر: &shop"""
+    """فتح المتجر: &متجر"""
     assert pool is not None
     items = await pool.fetch("SELECT * FROM shop_items WHERE is_active = TRUE ORDER BY price ASC LIMIT 12")
     desc = "\n".join(f"• **{i['name']}** — **{int(i['price']):,}**" for i in items) or "المتجر فارغ حالياً."
@@ -883,28 +964,95 @@ async def cmd_shop(ctx: commands.Context) -> None:
     await ctx.send(embed=embed, view=ShopView())
 
 
-@bot.command(name="leaderboard", aliases=["lb", "top"])
-async def cmd_leaderboard(ctx: commands.Context, board_type: str = "wins", period: str = "all") -> None:
-    """لوحة المتصدرين: &leaderboard [wins|gifts_received|gifts_sent|rewards|activity] [daily|weekly|monthly|all]"""
+@bot.command(name="محفظة", aliases=["wallet"])
+async def cmd_wallet(ctx: commands.Context) -> None:
+    """تفاصيل المحفظة: &محفظة"""
     assert pool is not None
-    board_type = board_type.lower()
-    period = period.lower()
+    uid = str(ctx.author.id)
+    bal = int(
+        await pool.fetchval(f"SELECT {WALLET_BAL_COL} FROM {WALLET_TABLE} WHERE {WALLET_ID_COL} = $1", uid) or 0
+    )
+    spent = int(
+        await pool.fetchval(
+            "SELECT COALESCE(SUM(-amount),0) FROM ledger_entries WHERE user_id = $1 AND amount < 0", uid
+        )
+        or 0
+    )
+    rewards = int(
+        await pool.fetchval(
+            "SELECT COALESCE(SUM(amount),0) FROM ledger_entries WHERE user_id = $1 AND entry_type = 'BATTLE_REWARD'",
+            uid,
+        )
+        or 0
+    )
+    gifts_recv = int(
+        await pool.fetchval(
+            "SELECT COALESCE(SUM(total_amount),0) FROM gift_transactions WHERE recipient_id = $1", uid
+        )
+        or 0
+    )
+    entries = await pool.fetch(
+        "SELECT entry_type, amount, created_at FROM ledger_entries WHERE user_id = $1 ORDER BY id DESC LIMIT 5",
+        uid,
+    )
+    hist = "\n".join(f"• `{e['entry_type']}`: **{int(e['amount']):+,}**" for e in entries) or "لا توجد عمليات."
+    embed = discord.Embed(title=f"💼 محفظة {ctx.author.display_name}", color=THEME["gold"])
+    embed.add_field(name="الرصيد", value=f"**{bal:,}**", inline=True)
+    embed.add_field(name="المنفق", value=f"**{spent:,}**", inline=True)
+    embed.add_field(name="المكافآت", value=f"**{rewards:,}**", inline=True)
+    embed.add_field(name="الهدايا المستلمة", value=f"**{gifts_recv:,}**", inline=True)
+    embed.add_field(name="آخر العمليات", value=hist, inline=False)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="المتصدرين", aliases=["leaderboard", "lb", "top"])
+async def cmd_leaderboard(ctx: commands.Context, board_type: str = "فوز", period: str = "الكل") -> None:
+    """لوحة المتصدرين: &المتصدرين [فوز|استلام|ارسال|مكافآت|اسبوعي|نشاط] [يومي|اسبوعي|شهري|الكل]"""
+    assert pool is not None
+    t_map = {
+        "فوز": "wins",
+        "wins": "wins",
+        "استلام": "gifts_received",
+        "gifts_received": "gifts_received",
+        "ارسال": "gifts_sent",
+        "إرسال": "gifts_sent",
+        "gifts_sent": "gifts_sent",
+        "مكافآت": "rewards",
+        "مكافات": "rewards",
+        "rewards": "rewards",
+        "اسبوعي": "weekly_best",
+        "أسبوعي": "weekly_best",
+        "نشاط": "activity",
+        "activity": "activity",
+    }
+    p_map = {
+        "يومي": "daily",
+        "daily": "daily",
+        "اسبوعي": "weekly",
+        "أسبوعي": "weekly",
+        "weekly": "weekly",
+        "شهري": "monthly",
+        "monthly": "monthly",
+    }
+    kind = t_map.get(board_type.lower(), "wins")
+    per = p_map.get(period.lower(), "all")
     interval = {
         "daily": "AND created_at >= NOW() - INTERVAL '1 day'",
         "weekly": "AND created_at >= NOW() - INTERVAL '7 days'",
         "monthly": "AND created_at >= NOW() - INTERVAL '30 days'",
-    }.get(period, "")
+    }.get(per, "")
 
-    if board_type == "gifts_received":
+    if kind == "gifts_received":
         sql = f"SELECT recipient_id AS uid, COALESCE(SUM(total_amount),0) AS score FROM gift_transactions WHERE 1=1 {interval} GROUP BY recipient_id ORDER BY score DESC LIMIT 10"
-    elif board_type == "gifts_sent":
+    elif kind == "gifts_sent":
         sql = f"SELECT sender_id AS uid, COALESCE(SUM(total_amount),0) AS score FROM gift_transactions WHERE 1=1 {interval} GROUP BY sender_id ORDER BY score DESC LIMIT 10"
-    elif board_type == "rewards":
+    elif kind == "rewards":
         sql = f"SELECT user_id AS uid, COALESCE(SUM(amount),0) AS score FROM ledger_entries WHERE entry_type='BATTLE_REWARD' AND amount>0 {interval} GROUP BY user_id ORDER BY score DESC LIMIT 10"
-    elif board_type == "activity":
+    elif kind == "weekly_best":
+        sql = "SELECT recipient_id AS uid, COALESCE(SUM(total_amount),0) AS score FROM gift_transactions WHERE created_at >= NOW() - INTERVAL '7 days' GROUP BY recipient_id ORDER BY score DESC LIMIT 10"
+    elif kind == "activity":
         sql = "SELECT uid, COUNT(*) AS score FROM (SELECT challenger_id AS uid FROM battles WHERE status IN ('ACTIVE','FINISHED','DRAW') UNION ALL SELECT opponent_id AS uid FROM battles WHERE status IN ('ACTIVE','FINISHED','DRAW')) t GROUP BY uid ORDER BY score DESC LIMIT 10"
     else:
-        board_type = "wins"
         sql = "SELECT winner_id AS uid, COUNT(*) AS score FROM battles WHERE status='FINISHED' AND winner_id IS NOT NULL GROUP BY winner_id ORDER BY score DESC LIMIT 10"
 
     rows = await pool.fetch(sql)
@@ -913,67 +1061,180 @@ async def cmd_leaderboard(ctx: commands.Context, board_type: str = "wins", perio
     await ctx.send(embed=embed)
 
 
-@bot.group(name="admin", invoke_without_command=True)
+@bot.group(name="ادارة", aliases=["admin"], invoke_without_command=True)
 async def cmd_admin(ctx: commands.Context) -> None:
-    """إدارة المواجهات: &admin status|duration|share|end-battle|add-gift"""
+    """لوحة إدارة المواجهات والهدايا"""
+    p = COMMAND_PREFIX
     await ctx.reply(
-        f"الأوامر الإدارية:\n"
-        f"`{COMMAND_PREFIX}admin status true|false`\n"
-        f"`{COMMAND_PREFIX}admin duration <seconds>`\n"
-        f"`{COMMAND_PREFIX}admin share <0-1>`\n"
-        f"`{COMMAND_PREFIX}admin end-battle <id>`\n"
-        f"`{COMMAND_PREFIX}admin add-gift <name> <emoji> <price>`"
+        f"أوامر الإدارة:\n"
+        f"`{p}ادارة حالة تشغيل|ايقاف`\n"
+        f"`{p}ادارة مدة <ثواني>`\n"
+        f"`{p}ادارة نسبة <0-1>`\n"
+        f"`{p}ادارة تعادل <NO_REWARD|REFUND_GIFTS|SPLIT_POOL>`\n"
+        f"`{p}ادارة انهاء <رقم>` | `{p}ادارة الغاء <رقم>`\n"
+        f"`{p}ادارة اضافة_هدية <اسم> <إيموجي> <سعر> [STANDARD|RARE|EXCLUSIVE]`\n"
+        f"`{p}ادارة حذف_هدية <id>` | `{p}ادارة سعر_هدية <id> <سعر>`\n"
+        f"`{p}ادارة اضافة_منتج <اسم> <فئة> <سعر> [أيام] [role_id] [موافقة]`\n"
+        f"`{p}ادارة سجل [عدد]`"
     )
 
 
-@cmd_admin.command(name="status")
-async def admin_status(ctx: commands.Context, enabled: bool) -> None:
+@cmd_admin.command(name="حالة", aliases=["status"])
+async def admin_status(ctx: commands.Context, state: str) -> None:
     if not is_admin_ctx(ctx):
         await ctx.reply("غير مصرح.")
         return
+    enabled = state.lower() in {"تشغيل", "true", "on", "1", "enable"}
     await set_setting("system_enabled", "true" if enabled else "false")
     await audit(ctx.author.id, "SET_STATUS", {"enabled": enabled})
     await ctx.reply(f"تم {'التفعيل' if enabled else 'الإيقاف'}.")
 
 
-@cmd_admin.command(name="duration")
+@cmd_admin.command(name="مدة", aliases=["duration"])
 async def admin_duration(ctx: commands.Context, seconds: int) -> None:
     if not is_admin_ctx(ctx):
         await ctx.reply("غير مصرح.")
         return
     sec = max(30, seconds)
     await set_setting("battle_duration_sec", str(sec))
+    await audit(ctx.author.id, "SET_DURATION", {"seconds": sec})
     await ctx.reply(f"تم ضبط المدة إلى {sec} ثانية.")
 
 
-@cmd_admin.command(name="share")
+@cmd_admin.command(name="نسبة", aliases=["share"])
 async def admin_share(ctx: commands.Context, ratio: float) -> None:
     if not is_admin_ctx(ctx):
         await ctx.reply("غير مصرح.")
         return
     val = min(1.0, max(0.0, ratio))
     await set_setting("winner_share", str(val))
-    await ctx.reply(f"تم ضبط النسبة إلى {val}.")
+    await audit(ctx.author.id, "SET_SHARE", {"ratio": val})
+    await ctx.reply(f"تم ضبط نسبة الفائز إلى {val}.")
 
 
-@cmd_admin.command(name="end-battle")
+@cmd_admin.command(name="تعادل", aliases=["draw-policy"])
+async def admin_draw_policy(ctx: commands.Context, policy: str) -> None:
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
+        return
+    pol = policy.upper()
+    if pol not in {"NO_REWARD", "REFUND_GIFTS", "SPLIT_POOL"}:
+        await ctx.reply("القيم المسموحة: `NO_REWARD` أو `REFUND_GIFTS` أو `SPLIT_POOL`.")
+        return
+    await set_setting("draw_policy", pol)
+    await audit(ctx.author.id, "SET_DRAW_POLICY", {"policy": pol})
+    await ctx.reply(f"تم ضبط سياسة التعادل إلى `{pol}`.")
+
+
+@cmd_admin.command(name="انهاء", aliases=["end-battle"])
 async def admin_end_battle(ctx: commands.Context, battle_id: int) -> None:
     if not is_admin_ctx(ctx):
         await ctx.reply("غير مصرح.")
         return
     await bot.finish_battle(battle_id)
+    await audit(ctx.author.id, "END_BATTLE", {"battle_id": battle_id})
     await ctx.reply(f"تم إنهاء المواجهة #{battle_id}.")
 
 
-@cmd_admin.command(name="add-gift")
-async def admin_add_gift(ctx: commands.Context, name: str, emoji: str, price: int) -> None:
+@cmd_admin.command(name="الغاء", aliases=["cancel-battle"])
+async def admin_cancel_battle(ctx: commands.Context, battle_id: int) -> None:
     assert pool is not None
     if not is_admin_ctx(ctx):
         await ctx.reply("غير مصرح.")
         return
-    tier = "EXCLUSIVE" if price >= 1000 else "STANDARD"
-    await pool.execute("INSERT INTO gifts (name, emoji, price, tier) VALUES ($1, $2, $3, $4)", name, emoji, price, tier)
-    await ctx.reply(f"تمت إضافة {emoji} {name}.")
+    row = await pool.fetchrow(
+        "UPDATE battles SET status = 'CANCELLED' WHERE id = $1 AND status IN ('PENDING','ACTIVE') RETURNING *",
+        battle_id,
+    )
+    if not row:
+        await ctx.reply("المواجهة غير موجودة أو منتهية.")
+        return
+    task = battle_tasks.pop(battle_id, None)
+    if task and not task.done():
+        task.cancel()
+    await bot.update_battle_message(dict(row), status_override="❌ تم إلغاء المواجهة بواسطة الإدارة", disable_buttons=True)
+    await audit(ctx.author.id, "CANCEL_BATTLE", {"battle_id": battle_id})
+    await ctx.reply(f"تم إلغاء المواجهة #{battle_id}.")
+
+
+@cmd_admin.command(name="اضافة_هدية", aliases=["add-gift"])
+async def admin_add_gift(
+    ctx: commands.Context, name: str, emoji: str, price: int, tier: str = "STANDARD"
+) -> None:
+    assert pool is not None
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
+        return
+    t = tier.upper() if tier.upper() in {"STANDARD", "RARE", "EXCLUSIVE"} else ("EXCLUSIVE" if price >= 1000 else "STANDARD")
+    await pool.execute("INSERT INTO gifts (name, emoji, price, tier) VALUES ($1, $2, $3, $4)", name, emoji, price, t)
+    await audit(ctx.author.id, "ADD_GIFT", {"name": name, "price": price, "tier": t})
+    await ctx.reply(f"تمت إضافة {emoji} {name} ({price:,}) [{t}].")
+
+
+@cmd_admin.command(name="حذف_هدية", aliases=["delete-gift"])
+async def admin_delete_gift(ctx: commands.Context, gift_id: int) -> None:
+    assert pool is not None
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
+        return
+    await pool.execute("UPDATE gifts SET is_active = FALSE WHERE id = $1", gift_id)
+    await audit(ctx.author.id, "DISABLE_GIFT", {"gift_id": gift_id})
+    await ctx.reply(f"تم إيقاف الهدية #{gift_id}.")
+
+
+@cmd_admin.command(name="سعر_هدية", aliases=["price-gift"])
+async def admin_price_gift(ctx: commands.Context, gift_id: int, price: int) -> None:
+    assert pool is not None
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
+        return
+    await pool.execute("UPDATE gifts SET price = $2 WHERE id = $1", gift_id, price)
+    await audit(ctx.author.id, "PRICE_GIFT", {"gift_id": gift_id, "price": price})
+    await ctx.reply(f"تم تحديث سعر الهدية #{gift_id} إلى {price:,}.")
+
+
+@cmd_admin.command(name="اضافة_منتج", aliases=["add-item"])
+async def admin_add_item(
+    ctx: commands.Context,
+    name: str,
+    category: str,
+    price: int,
+    duration_days: Optional[int] = None,
+    role_id: Optional[str] = None,
+    requires_approval: bool = True,
+) -> None:
+    assert pool is not None
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
+        return
+    await pool.execute(
+        """
+        INSERT INTO shop_items (name, category, price, duration_days, role_id, requires_approval)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        """,
+        name,
+        category.upper(),
+        price,
+        duration_days,
+        role_id,
+        requires_approval,
+    )
+    await audit(ctx.author.id, "ADD_SHOP_ITEM", {"name": name, "price": price})
+    await ctx.reply(f"تمت إضافة المنتج **{name}** ({price:,}).")
+
+
+@cmd_admin.command(name="سجل", aliases=["audit"])
+async def admin_audit(ctx: commands.Context, limit: int = 8) -> None:
+    assert pool is not None
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
+        return
+    rows = await pool.fetch(
+        "SELECT admin_id, action, created_at FROM admin_audit_logs ORDER BY id DESC LIMIT $1",
+        max(1, min(20, limit)),
+    )
+    lines = [f"• <@{r['admin_id']}> — `{r['action']}`" for r in rows] or ["لا توجد سجلات."]
+    await ctx.reply("\n".join(lines))
 
 
 if __name__ == "__main__":
