@@ -94,7 +94,12 @@ async def safe_reply(interaction: discord.Interaction, *, ephemeral: bool = True
 
 class SudanshipBot(commands.Bot):
     def __init__(self) -> None:
-        super().__init__(command_prefix=PREFIX, intents=intents, help_command=None)
+        super().__init__(
+            command_prefix=PREFIX,
+            intents=intents,
+            help_command=None,
+            allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False),
+        )
         self.db: Optional[asyncpg.Pool] = None
         self.active_battles: Dict[int, dict] = {}
         self.busy_players: Dict[int, int] = {}
@@ -116,7 +121,12 @@ class SudanshipBot(commands.Bot):
         if not dsn:
             raise RuntimeError("DATABASE_URL environment variable is missing.")
 
-        self.db = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=10)
+        self.db = await asyncpg.create_pool(
+            dsn=dsn,
+            min_size=1,
+            max_size=10,
+            statement_cache_size=0,
+        )
         await init_db(self.db)
         self.asset_paths = discover_assets()
         print(f"[SUDANSHIP] Discovered assets: {self.asset_paths}")
@@ -261,8 +271,8 @@ def draw_red_name_bar(img: Image.Image, text: str, cx: int, top_y: int, font: Im
     bbox = draw.textbbox((0, 0), label, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
-    pad_x = max(14, int(font.size * 0.45))
-    pad_y = max(6, int(font.size * 0.22))
+    pad_x = max(14, int(getattr(font, "size", 24) * 0.45))
+    pad_y = max(6, int(getattr(font, "size", 24) * 0.22))
     box_w = min(max_width, max(tw + pad_x * 2, 90))
     box_h = th + pad_y * 2
     x0 = int(cx - box_w / 2)
@@ -818,7 +828,7 @@ async def refresh_shop_message(guild: discord.Guild) -> None:
 # ==============================================================================
 
 def find_battle_role_mention(guild: discord.Guild) -> str:
-    role = discord.utils.find(lambda r: r.name.upper() == "BATTLE", guild.roles)
+    role = discord.utils.find(lambda r: r.name.strip().upper() == "BATTLE", guild.roles)
     return role.mention if role else "@BATTLE"
 
 
@@ -828,7 +838,10 @@ def resolve_announce_channel(guild: discord.Guild, cfg: dict, fallback: Optional
         ch = bot.get_channel(int(ch_id)) or guild.get_channel(int(ch_id))
         if isinstance(ch, discord.TextChannel):
             return ch
-    vs_ch = discord.utils.find(lambda c: isinstance(c, discord.TextChannel) and c.name.lower() == "vs", guild.channels)
+    vs_ch = discord.utils.find(
+        lambda c: isinstance(c, discord.TextChannel) and c.name.strip().lower() in {"vs", "battles", "battle"},
+        guild.channels,
+    )
     return vs_ch or fallback
 
 
