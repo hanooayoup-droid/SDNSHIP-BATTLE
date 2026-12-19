@@ -64,16 +64,28 @@ def parse_user_id_loose(raw: str) -> int:
     return int(cleaned)
 
 
-async def safe_defer(interaction: discord.Interaction, ephemeral: bool = True) -> None:
-    if not interaction.response.is_done():
+async def safe_defer(interaction: discord.Interaction, ephemeral: bool = True) -> bool:
+    if interaction.response.is_done():
+        return True
+    try:
         await interaction.response.defer(ephemeral=ephemeral)
+        return True
+    except discord.NotFound:
+        return False
+    except discord.HTTPException:
+        return False
 
 
 async def safe_reply(interaction: discord.Interaction, *, ephemeral: bool = True, **kwargs) -> None:
-    if interaction.response.is_done():
-        await interaction.followup.send(ephemeral=ephemeral, **kwargs)
-    else:
-        await interaction.response.send_message(ephemeral=ephemeral, **kwargs)
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(ephemeral=ephemeral, **kwargs)
+        else:
+            await interaction.response.send_message(ephemeral=ephemeral, **kwargs)
+    except discord.NotFound:
+        pass
+    except discord.HTTPException:
+        pass
 
 
 class SudanshipBot(commands.Bot):
@@ -825,21 +837,28 @@ async def restore_active_battles(client: SudanshipBot) -> None:
 
 async def send_wallet_embed(interaction: discord.Interaction) -> None:
     assert bot.db is not None
-    await safe_defer(interaction, ephemeral=True)
+    if not await safe_defer(interaction, ephemeral=True):
+        return
     uid = int(interaction.user.id)
-    async with bot.db.acquire() as conn:
-        await ensure_user(conn, uid)
-        u = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", uid)
-        inv_rows = await conn.fetch(
-            """
-            SELECT s.emoji, s.price, inv.qty
-            FROM user_inventory inv
-            JOIN shop_items s ON s.item_key = inv.item_key
-            WHERE inv.user_id = $1 AND inv.qty > 0
-            ORDER BY s.price ASC
-            """,
-            uid,
-        )
+    try:
+        async with bot.db.acquire() as conn:
+            await ensure_user(conn, uid)
+            u = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", uid)
+            inv_rows = await conn.fetch(
+                """
+                SELECT s.emoji, s.price, inv.qty
+                FROM user_inventory inv
+                JOIN shop_items s ON s.item_key = inv.item_key
+                WHERE inv.user_id = $1 AND inv.qty > 0
+                ORDER BY s.price ASC
+                """,
+                uid,
+            )
+    except Exception as e:
+        print(f"[SUDANSHIP] wallet db error: {e}")
+        await safe_reply(interaction, content="❌ تعذر قراءة المحفظة حالياً، حاول مرة أخرى.", ephemeral=True)
+        return
+
     bal = int(u["balance"]) if u else 0
     gifts_txt = "\n".join(f"{r['emoji']} | {int(r['price']):,} عملة (x{int(r['qty'])})" for r in inv_rows) if inv_rows else "لا توجد هدايا حالياً."
     embed = discord.Embed(title=interaction.user.display_name, color=discord.Color.gold())
@@ -860,7 +879,8 @@ class BattleInviteView(discord.ui.View):
     @discord.ui.button(label="تأكيد", style=discord.ButtonStyle.secondary, custom_id="sdn_inv_accept")
     async def accept_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         assert bot.db is not None
-        await safe_defer(interaction, ephemeral=True)
+        if not await safe_defer(interaction, ephemeral=True):
+            return
         async with bot.db.acquire() as conn:
             inv = await conn.fetchrow("SELECT * FROM battle_invites WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1")
             if not inv:
@@ -888,7 +908,8 @@ class BattleInviteView(discord.ui.View):
     @discord.ui.button(label="رفض", style=discord.ButtonStyle.secondary, custom_id="sdn_inv_decline")
     async def decline_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         assert bot.db is not None
-        await safe_defer(interaction, ephemeral=True)
+        if not await safe_defer(interaction, ephemeral=True):
+            return
         async with bot.db.acquire() as conn:
             inv = await conn.fetchrow("SELECT * FROM battle_invites WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1")
             if not inv:
@@ -1208,7 +1229,8 @@ class ShopPanelView(discord.ui.View):
     def _make_buy_callback(self, key: str, emoji: str):
         async def callback(interaction: discord.Interaction) -> None:
             assert bot.db is not None
-            await safe_defer(interaction, ephemeral=True)
+            if not await safe_defer(interaction, ephemeral=True):
+                return
             uid = int(interaction.user.id)
             async with bot.db.acquire() as conn:
                 async with conn.transaction():
