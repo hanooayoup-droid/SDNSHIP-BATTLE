@@ -1,16 +1,14 @@
-import asyncio
 import io
 import os
 import random
 import time
 import traceback
-from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 import asyncpg
 import discord
 from discord.ext import commands, tasks
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 # ==============================================================================
 # Configuration & Constants
@@ -90,22 +88,33 @@ class SudanshipBot(commands.Bot):
             self.views_registered = True
 
         await restore_active_battles(self)
-        self.battle_tick.start()
-        self.voice_reward_tick.start()
+        if not battle_tick.is_running():
+            battle_tick.start()
+        if not voice_reward_tick.is_running():
+            voice_reward_tick.start()
 
     async def close(self) -> None:
-        self.battle_tick.cancel()
-        self.voice_reward_tick.cancel()
-        if self.db:
-            await self.db.close()
+        if battle_tick.is_running():
+            battle_tick.cancel()
+        if voice_reward_tick.is_running():
+            voice_reward_tick.cancel()
+        if self.db is not None:
+            try:
+                await asyncio.wait_for(self.db.close(), timeout=5)
+            except Exception:
+                pass
+            self.db = None
         await super().close()
 
+
+import asyncio  # noqa: E402
 
 bot = SudanshipBot()
 
 # ==============================================================================
 # Asset Discovery & Image Helpers
 # ==============================================================================
+
 
 def discover_assets() -> Dict[str, str]:
     resolved: Dict[str, str] = {}
@@ -121,7 +130,6 @@ def discover_assets() -> Dict[str, str]:
 
     for base in ASSET_BASES:
         found = None
-        # Exact candidates first
         candidates = []
         for folder in ["assets", "."]:
             for ext in exts:
@@ -130,7 +138,6 @@ def discover_assets() -> Dict[str, str]:
             if os.path.isfile(c):
                 found = c
                 break
-        # Fallback prefix match
         if not found:
             for path in all_files:
                 fname = os.path.basename(path).lower()
@@ -184,7 +191,15 @@ async def fetch_avatar_bytes(user: discord.abc.User) -> Optional[bytes]:
         return None
 
 
-def draw_centered_text(draw: ImageDraw.ImageDraw, text: str, center_x: int, top_y: int, font: ImageFont.ImageFont, fill=(255, 240, 200, 255), stroke=(20, 8, 5, 255)) -> None:
+def draw_centered_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    center_x: int,
+    top_y: int,
+    font: ImageFont.ImageFont,
+    fill=(255, 240, 200, 255),
+    stroke=(20, 8, 5, 255),
+) -> None:
     bbox = draw.textbbox((0, 0), text, font=font)
     w = bbox[2] - bbox[0]
     x = int(center_x - w / 2)
@@ -201,6 +216,7 @@ def image_to_discord_file(img: Image.Image, filename: str) -> discord.File:
 # ==============================================================================
 # Database Layer (PostgreSQL / Neon)
 # ==============================================================================
+
 
 async def init_db(pool: asyncpg.Pool) -> None:
     async with pool.acquire() as conn:
@@ -373,6 +389,7 @@ async def send_tx_log(guild_id: int, text: str, shop: bool = False) -> None:
 # Smart Member Resolution (Full Guild Scan)
 # ==============================================================================
 
+
 async def resolve_member(guild: discord.Guild, user_id: int) -> Optional[discord.abc.User]:
     member = guild.get_member(user_id)
     if member:
@@ -409,6 +426,7 @@ async def resolve_user_input(guild: discord.Guild, raw: str) -> Optional[discord
 # ==============================================================================
 # Dynamic Image Renderers (No Embeds)
 # ==============================================================================
+
 
 async def render_battle_card(guild: discord.Guild, battle: dict) -> discord.File:
     is_duo = battle["mode"] == "duo"
@@ -543,6 +561,7 @@ async def render_leaderboard_card(guild: discord.Guild) -> discord.File:
 # Battle Engine & Persistence
 # ==============================================================================
 
+
 async def restore_active_battles(client: SudanshipBot) -> None:
     assert client.db is not None
     async with client.db.acquire() as conn:
@@ -674,6 +693,7 @@ async def finish_battle(guild_id: int, forced: bool = False) -> Optional[str]:
 # ==============================================================================
 # Modals & Views (Buttons / Selects)
 # ==============================================================================
+
 
 class StartBattleModal(discord.ui.Modal, title="بدء مواجهة جديدة"):
     opponent_input = discord.ui.TextInput(
@@ -890,7 +910,6 @@ class ShopPanelView(discord.ui.View):
                     await interaction.response.send_message(f"❌ رصيدك غير كافٍ ({price} عملة مطلوبة).", ephemeral=True)
                     return
 
-                # Route gift to opponent team automatically if sender is in a team
                 if sender_id in battle["team_a"]:
                     target_team = "B"
                     battle["score_b"] += price
@@ -979,6 +998,7 @@ class AdminPanelView(discord.ui.View):
 # Background Loops (Battles & Voice Rewards)
 # ==============================================================================
 
+
 @tasks.loop(seconds=10)
 async def battle_tick() -> None:
     now = time.time()
@@ -1015,6 +1035,7 @@ async def voice_reward_tick() -> None:
 # ==============================================================================
 # Events & Commands (& prefix)
 # ==============================================================================
+
 
 @bot.event
 async def on_ready() -> None:
