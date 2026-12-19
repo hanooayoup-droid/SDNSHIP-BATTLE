@@ -326,17 +326,31 @@ async def render_leaderboard_card(guild: discord.Guild) -> discord.File:
     w, h = img.size
     draw = ImageDraw.Draw(img)
 
+    specs = [
+        ("wins", "فوز"),
+        ("gifts_received", "هدية"),
+        ("gifts_sent", "إرسال"),
+        ("total_rewards", "عملة"),
+        ("weekly_score", "أسبوعي"),
+        ("battles_played", "مواجهة"),
+    ]
+    rows: List[Optional[asyncpg.Record]] = []
     async with bot.db.acquire() as conn:
-        rows = [
-            await conn.fetchrow("SELECT user_id, wins AS v FROM users ORDER BY wins DESC LIMIT 1"),
-            await conn.fetchrow("SELECT user_id, gifts_received AS v FROM users ORDER BY gifts_received DESC LIMIT 1"),
-            await conn.fetchrow("SELECT user_id, gifts_sent AS v FROM users ORDER BY gifts_sent DESC LIMIT 1"),
-            await conn.fetchrow("SELECT user_id, total_rewards AS v FROM users ORDER BY total_rewards DESC LIMIT 1"),
-            await conn.fetchrow("SELECT user_id, weekly_score AS v FROM users ORDER BY weekly_score DESC LIMIT 1"),
-            await conn.fetchrow("SELECT user_id, battles_played AS v FROM users ORDER BY battles_played DESC LIMIT 1"),
-        ]
+        existing_cols = {
+            str(r["column_name"]).lower()
+            for r in await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'users'
+                """
+            )
+        }
+        for col, _ in specs:
+            if col in existing_cols:
+                rows.append(await conn.fetchrow(f"SELECT user_id, {col} AS v FROM users ORDER BY {col} DESC LIMIT 1"))
+            else:
+                rows.append(None)
 
-    labels = ["فوز", "هدية", "إرسال", "عملة", "أسبوعي", "مواجهة"]
     font_val = load_font(max(24, int(w * 0.032)), bold=True)
     diam = int(w * 0.11)
     cx = int(w * 0.84)
@@ -353,13 +367,13 @@ async def render_leaderboard_card(guild: discord.Guild) -> discord.File:
             circle = make_circle_avatar(raw, diam)
             img.paste(circle, (cx - diam // 2, cy - diam // 2), circle)
         name = (user.display_name if user else str(uid))[:12]
-        draw.text((int(w * 0.50), cy - 16), f"{name} • {int(r['v']):,} {labels[idx]}", font=font_val, fill=(255, 240, 200, 255))
+        draw.text((int(w * 0.50), cy - 16), f"{name} • {int(r['v']):,} {specs[idx][1]}", font=font_val, fill=(255, 240, 200, 255))
 
     return image_to_file(img, "leaderboard.jpg")
 
 
 # ==============================================================================
-# Database (with automatic legacy schema migration & inventory column recovery)
+# Database (with automatic legacy schema migration & column recovery)
 # ==============================================================================
 
 async def _column_type(conn: asyncpg.Connection, table: str, column: str) -> Optional[str]:
@@ -384,6 +398,22 @@ async def _migrate_text_id_to_bigint(conn: asyncpg.Connection, table: str, colum
             print(f"[SUDANSHIP] Migrated {table}.{column} from {col_type} to BIGINT")
         except Exception as e:
             print(f"[SUDANSHIP] Migration warning on {table}.{column}: {e}")
+
+
+async def _ensure_users_schema(conn: asyncpg.Connection) -> None:
+    await _migrate_text_id_to_bigint(conn, "users", "user_id")
+    for col_sql in [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS balance BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS wins BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS draws BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS battles_played BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS gifts_received BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS gifts_sent BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS total_rewards BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS weekly_score BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+    ]:
+        await conn.execute(col_sql)
 
 
 async def _ensure_inventory_schema(conn: asyncpg.Connection) -> None:
@@ -476,7 +506,7 @@ async def init_db(pool: asyncpg.Pool) -> None:
         ]:
             await conn.execute(col_sql)
 
-        await _migrate_text_id_to_bigint(conn, "users", "user_id")
+        await _ensure_users_schema(conn)
         await _migrate_text_id_to_bigint(conn, "guild_config", "guild_id")
         await _ensure_inventory_schema(conn)
 
