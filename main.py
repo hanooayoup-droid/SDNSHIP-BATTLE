@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import asyncpg
 import discord
-from discord import app_commands
+from discord.ext import commands
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -28,9 +28,13 @@ def resolve_database_url() -> str:
     for key in ("DATABASE_URL", "DATABASE_PUBLIC_URL", "POSTGRES_URL"):
         val = (os.getenv(key) or "").strip()
         if val:
-            return val
+            return (
+                val.replace("&channel_binding=require", "")
+                .replace("?channel_binding=require&", "?")
+                .replace("?channel_binding=require", "")
+            )
     raise RuntimeError(
-        "Missing DATABASE_URL (add PostgreSQL in Railway and link DATABASE_URL to worker)"
+        "Missing DATABASE_URL (add PostgreSQL/Neon and link DATABASE_URL to worker)"
     )
 
 
@@ -41,9 +45,8 @@ def safe_ident(name: str, label: str) -> str:
 
 
 DISCORD_TOKEN = require_env("DISCORD_TOKEN")
-CLIENT_ID = (os.getenv("CLIENT_ID") or "").strip()
-GUILD_ID = (os.getenv("GUILD_ID") or "").strip()
 DATABASE_URL = resolve_database_url()
+COMMAND_PREFIX = (os.getenv("COMMAND_PREFIX") or "&").strip() or "&"
 
 WALLET_TABLE = safe_ident((os.getenv("WALLET_TABLE") or "users").strip(), "WALLET_TABLE")
 WALLET_ID_COL = safe_ident((os.getenv("WALLET_ID_COLUMN") or "user_id").strip(), "WALLET_ID_COLUMN")
@@ -56,7 +59,7 @@ if DRAW_POLICY_ENV not in {"NO_REWARD", "REFUND_GIFTS", "SPLIT_POOL"}:
     DRAW_POLICY_ENV = "NO_REWARD"
 
 ADMIN_ROLE_IDS = {
-    s.strip() for s in (os.getenv("ADMIN_ROLE_IDS") or "").split(",") if s.strip()
+    int(s.strip()) for s in (os.getenv("ADMIN_ROLE_IDS") or "").split(",") if s.strip().isdigit()
 }
 
 THEME = {
@@ -204,12 +207,15 @@ def format_remaining(ends_at: Optional[datetime]) -> str:
     return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
-def is_admin(interaction: discord.Interaction) -> bool:
-    if interaction.permissions.administrator:
+def is_admin_ctx(ctx: commands.Context) -> bool:
+    if ctx.guild is None:
+        return False
+    member = ctx.author if isinstance(ctx.author, discord.Member) else ctx.guild.get_member(ctx.author.id)
+    if not member:
+        return False
+    if member.guild_permissions.administrator:
         return True
-    if isinstance(interaction.user, discord.Member):
-        return any(r.id in {int(x) for x in ADMIN_ROLE_IDS if x.isdigit()} for r in interaction.user.roles)
-    return False
+    return any(r.id in ADMIN_ROLE_IDS for r in member.roles)
 
 
 async def get_setting(key: str, default: str) -> str:
@@ -241,7 +247,9 @@ async def audit(admin_id: int, action: str, payload: Dict[str, Any]) -> None:
     )
 
 
-async def debit_wallet(conn: asyncpg.Connection, key: str, user_id: str, amount: int, entry_type: str, ref_id: str) -> Tuple[bool, int]:
+async def debit_wallet(
+    conn: asyncpg.Connection, key: str, user_id: str, amount: int, entry_type: str, ref_id: str
+) -> Tuple[bool, int]:
     ins = await conn.fetchrow(
         """
         INSERT INTO ledger_entries (idempotency_key, user_id, entry_type, amount, ref_type, ref_id)
@@ -272,7 +280,9 @@ async def debit_wallet(conn: asyncpg.Connection, key: str, user_id: str, amount:
     return True, int(upd["bal"])
 
 
-async def credit_wallet(conn: asyncpg.Connection, key: str, user_id: str, amount: int, entry_type: str, ref_id: str) -> None:
+async def credit_wallet(
+    conn: asyncpg.Connection, key: str, user_id: str, amount: int, entry_type: str, ref_id: str
+) -> None:
     ins = await conn.fetchrow(
         """
         INSERT INTO ledger_entries (idempotency_key, user_id, entry_type, amount, ref_type, ref_id)
@@ -306,11 +316,12 @@ async def credit_wallet(conn: asyncpg.Connection, key: str, user_id: str, amount
         )
 
 
-class SudanshipBot(discord.Client):
+class SudanshipBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.default()
-        super().__init__(intents=intents)
-        self.tree = app_commands.CommandTree(self)
+        intents.message_content = True
+        intents.members = True
+        super().__init__(command_prefix=COMMAND_PREFIX, intents=intents)
 
     async def setup_hook(self) -> None:
         global pool
@@ -318,19 +329,12 @@ class SudanshipBot(discord.Client):
         async with pool.acquire() as conn:
             await conn.execute(SCHEMA_SQL)
 
-        if GUILD_ID.isdigit():
-            guild = discord.Object(id=int(GUILD_ID))
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-        else:
-            await self.tree.sync()
-
     async def on_ready(self) -> None:
         assert pool is not None
         active = await pool.fetch("SELECT * FROM battles WHERE status = 'ACTIVE' ORDER BY id ASC")
         for b in active:
             self.schedule_battle(dict(b))
-        print(f"[{THEME['brand']}] Ready as {self.user}. Restored {len(active)} active battle(s).")
+        print(f"[{THEME['brand']}] Ready as {self.user} | Prefix: {COMMAND_PREFIX} | Restored {len(active)} battle(s).")
 
     def schedule_battle(self, battle: Dict[str, Any]) -> None:
         bid = int(battle["id"])
@@ -487,7 +491,9 @@ class SudanshipBot(discord.Client):
         )
         return embed
 
-    async def update_battle_message(self, battle: Dict[str, Any], status_override: Optional[str] = None, disable_buttons: bool = False) -> None:
+    async def update_battle_message(
+        self, battle: Dict[str, Any], status_override: Optional[str] = None, disable_buttons: bool = False
+    ) -> None:
         ch_id = battle.get("channel_id")
         msg_id = battle.get("message_id")
         if not ch_id or not msg_id:
@@ -589,11 +595,16 @@ class ActiveBattleView(discord.ui.View):
 
 
 class GiftSelectView(discord.ui.View):
-    def __init__(self, bot_client: SudanshipBot, battle_id: int, c_id: str, o_id: str, gifts: List[asyncpg.Record]) -> None:
+    def __init__(
+        self, bot_client: SudanshipBot, battle_id: int, c_id: str, o_id: str, gifts: List[asyncpg.Record]
+    ) -> None:
         super().__init__(timeout=120)
         self.bot_client = bot_client
         self.battle_id = battle_id
-        gift_opts = [discord.SelectOption(label=f"{g['name']} ({int(g['price']):,})", emoji=g["emoji"], value=str(g["id"])) for g in gifts]
+        gift_opts = [
+            discord.SelectOption(label=f"{g['name']} ({int(g['price']):,})", emoji=g["emoji"], value=str(g["id"]))
+            for g in gifts
+        ]
         target_opts = [
             discord.SelectOption(label="المتنافس الأول", value=c_id),
             discord.SelectOption(label="المتنافس الثاني", value=o_id),
@@ -668,7 +679,13 @@ class ConfirmGiftView(discord.ui.View):
                         (idempotency_key, battle_id, sender_id, recipient_id, gift_id, quantity, unit_price, total_amount)
                     VALUES ($1, $2, $3, $4, $5, 1, $6, $7)
                     """,
-                    key, bid, str(interaction.user.id), str(draft["recipient_id"]), gift["id"], price, price,
+                    key,
+                    bid,
+                    str(interaction.user.id),
+                    str(draft["recipient_id"]),
+                    gift["id"],
+                    price,
+                    price,
                 )
                 is_c = str(draft["recipient_id"]) == battle["challenger_id"]
                 updated = dict(
@@ -678,7 +695,9 @@ class ConfirmGiftView(discord.ui.View):
                         SET challenger_total = challenger_total + $2, opponent_total = opponent_total + $3
                         WHERE id = $1 RETURNING *
                         """,
-                        bid, price if is_c else 0, 0 if is_c else price,
+                        bid,
+                        price if is_c else 0,
+                        0 if is_c else price,
                     )
                 )
 
@@ -740,13 +759,22 @@ class ShopView(discord.ui.View):
                             await c_inter.response.edit_message(content="مكرر.", view=None)
                             return
                         status = "PENDING_APPROVAL" if it["requires_approval"] else "COMPLETED"
-                        exp = datetime.now(timezone.utc) + timedelta(days=int(it["duration_days"])) if it["duration_days"] else None
+                        exp = (
+                            datetime.now(timezone.utc) + timedelta(days=int(it["duration_days"]))
+                            if it["duration_days"]
+                            else None
+                        )
                         await conn.execute(
                             """
                             INSERT INTO shop_purchases (idempotency_key, user_id, item_id, price_paid, status, expires_at)
                             VALUES ($1, $2, $3, $4, $5, $6)
                             """,
-                            key, str(c_inter.user.id), it["id"], price, status, exp,
+                            key,
+                            str(c_inter.user.id),
+                            it["id"],
+                            price,
+                            status,
+                            exp,
                         )
                         if not it["requires_approval"] and it["role_id"] and c_inter.guild:
                             member = c_inter.guild.get_member(c_inter.user.id)
@@ -756,11 +784,15 @@ class ShopView(discord.ui.View):
                                     await member.add_roles(role)
                                 except Exception:
                                     pass
-                await c_inter.response.edit_message(content=f"✅ تم شراء **{it['name']}** ({status})! رصيدك: **{bal:,}**", view=None)
+                await c_inter.response.edit_message(
+                    content=f"✅ تم شراء **{it['name']}** ({status})! رصيدك: **{bal:,}**", view=None
+                )
 
             ok_btn.callback = _confirm
             view.add_item(ok_btn)
-            await inter.response.edit_message(content=f"تأكيد شراء **{item['name']}** بسعر **{int(item['price']):,}**؟", view=view)
+            await inter.response.edit_message(
+                content=f"تأكيد شراء **{item['name']}** بسعر **{int(item['price']):,}**؟", view=view
+            )
 
         select.callback = _on_select
         v = discord.ui.View(timeout=120)
@@ -787,21 +819,25 @@ class ShopView(discord.ui.View):
             """,
             str(interaction.user.id),
         )
-        msg = "\n".join(f"• **{r['name'] or 'منتج'}** — {int(r['price_paid']):,} ({r['status']})" for r in rows) or "لا توجد مشتريات."
+        msg = (
+            "\n".join(f"• **{r['name'] or 'منتج'}** — {int(r['price_paid']):,} ({r['status']})" for r in rows)
+            or "لا توجد مشتريات."
+        )
         await interaction.response.send_message(msg, ephemeral=True)
 
 
 bot = SudanshipBot()
 
 
-@bot.tree.command(name="battle", description="تحدي عضو آخر في مواجهة SUDANSHIP")
-async def cmd_battle(interaction: discord.Interaction, opponent: discord.User) -> None:
+@bot.command(name="battle")
+async def cmd_battle(ctx: commands.Context, opponent: discord.Member = None) -> None:
+    """تحدي عضو آخر: &battle @member"""
     assert pool is not None
     if (await get_setting("system_enabled", "true")) != "true":
-        await interaction.response.send_message("النظام متوقف حالياً.", ephemeral=True)
+        await ctx.reply("النظام متوقف حالياً.")
         return
-    if opponent.id == interaction.user.id:
-        await interaction.response.send_message("لا يمكنك تحدي نفسك.", ephemeral=True)
+    if opponent is None or opponent.bot or opponent.id == ctx.author.id:
+        await ctx.reply(f"الاستخدام الصحيح: `{COMMAND_PREFIX}battle @member`")
         return
 
     duration = int(await get_setting("battle_duration_sec", str(DEFAULT_DURATION_SEC)))
@@ -814,131 +850,131 @@ async def cmd_battle(interaction: discord.Interaction, opponent: discord.User) -
                   AND (challenger_id = $1 OR opponent_id = $1 OR challenger_id = $2 OR opponent_id = $2)
                 LIMIT 1
                 """,
-                str(interaction.user.id),
+                str(ctx.author.id),
                 str(opponent.id),
             )
             if busy:
-                await interaction.response.send_message("أحد الطرفين في مواجهة حالياً.", ephemeral=True)
+                await ctx.reply("أحد الطرفين في مواجهة حالياً.")
                 return
             row = dict(
                 await conn.fetchrow(
                     "INSERT INTO battles (challenger_id, opponent_id, status, duration_sec) VALUES ($1, $2, 'PENDING', $3) RETURNING *",
-                    str(interaction.user.id),
+                    str(ctx.author.id),
                     str(opponent.id),
                     duration,
                 )
             )
 
     embed = await bot.build_battle_embed(row)
-    await interaction.response.send_message(
-        content=f"{opponent.mention} وصلك تحدٍ من {interaction.user.mention}!",
+    await ctx.send(
+        content=f"{opponent.mention} وصلك تحدٍ من {ctx.author.mention}!",
         embed=embed,
         view=PendingBattleView(bot, int(row["id"])),
     )
 
 
-@bot.tree.command(name="shop", description="فتح متجر SUDANSHIP ومحفظتك")
-async def cmd_shop(interaction: discord.Interaction) -> None:
+@bot.command(name="shop")
+async def cmd_shop(ctx: commands.Context) -> None:
+    """فتح المتجر: &shop"""
     assert pool is not None
     items = await pool.fetch("SELECT * FROM shop_items WHERE is_active = TRUE ORDER BY price ASC LIMIT 12")
     desc = "\n".join(f"• **{i['name']}** — **{int(i['price']):,}**" for i in items) or "المتجر فارغ حالياً."
     embed = discord.Embed(title=f"🌿 {THEME['brand']} SHOP", description=desc, color=THEME["crimson"])
-    await interaction.response.send_message(embed=embed, view=ShopView(), ephemeral=True)
+    await ctx.send(embed=embed, view=ShopView())
 
 
-@bot.tree.command(name="leaderboard", description="لوحة المتصدرين")
-@app_commands.choices(
-    type=[
-        app_commands.Choice(name="أكثر فوزاً", value="wins"),
-        app_commands.Choice(name="أكثر استلاماً للهدايا", value="gifts_received"),
-        app_commands.Choice(name="أكثر إرسالاً للهدايا", value="gifts_sent"),
-        app_commands.Choice(name="أعلى مكافآت", value="rewards"),
-        app_commands.Choice(name="أكثر نشاطاً", value="activity"),
-    ],
-    period=[
-        app_commands.Choice(name="يومي", value="daily"),
-        app_commands.Choice(name="أسبوعي", value="weekly"),
-        app_commands.Choice(name="شهري", value="monthly"),
-        app_commands.Choice(name="إجمالي", value="all"),
-    ],
-)
-async def cmd_leaderboard(interaction: discord.Interaction, type: str, period: str = "all") -> None:
+@bot.command(name="leaderboard", aliases=["lb", "top"])
+async def cmd_leaderboard(ctx: commands.Context, board_type: str = "wins", period: str = "all") -> None:
+    """لوحة المتصدرين: &leaderboard [wins|gifts_received|gifts_sent|rewards|activity] [daily|weekly|monthly|all]"""
     assert pool is not None
+    board_type = board_type.lower()
+    period = period.lower()
     interval = {
         "daily": "AND created_at >= NOW() - INTERVAL '1 day'",
         "weekly": "AND created_at >= NOW() - INTERVAL '7 days'",
         "monthly": "AND created_at >= NOW() - INTERVAL '30 days'",
     }.get(period, "")
 
-    if type == "gifts_received":
+    if board_type == "gifts_received":
         sql = f"SELECT recipient_id AS uid, COALESCE(SUM(total_amount),0) AS score FROM gift_transactions WHERE 1=1 {interval} GROUP BY recipient_id ORDER BY score DESC LIMIT 10"
-    elif type == "gifts_sent":
+    elif board_type == "gifts_sent":
         sql = f"SELECT sender_id AS uid, COALESCE(SUM(total_amount),0) AS score FROM gift_transactions WHERE 1=1 {interval} GROUP BY sender_id ORDER BY score DESC LIMIT 10"
-    elif type == "rewards":
+    elif board_type == "rewards":
         sql = f"SELECT user_id AS uid, COALESCE(SUM(amount),0) AS score FROM ledger_entries WHERE entry_type='BATTLE_REWARD' AND amount>0 {interval} GROUP BY user_id ORDER BY score DESC LIMIT 10"
-    elif type == "activity":
+    elif board_type == "activity":
         sql = "SELECT uid, COUNT(*) AS score FROM (SELECT challenger_id AS uid FROM battles WHERE status IN ('ACTIVE','FINISHED','DRAW') UNION ALL SELECT opponent_id AS uid FROM battles WHERE status IN ('ACTIVE','FINISHED','DRAW')) t GROUP BY uid ORDER BY score DESC LIMIT 10"
     else:
+        board_type = "wins"
         sql = "SELECT winner_id AS uid, COUNT(*) AS score FROM battles WHERE status='FINISHED' AND winner_id IS NOT NULL GROUP BY winner_id ORDER BY score DESC LIMIT 10"
 
     rows = await pool.fetch(sql)
     lines = [f"**{i + 1}.** <@{r['uid']}> — **{int(r['score']):,}**" for i, r in enumerate(rows)] or ["لا توجد بيانات."]
-    embed = discord.Embed(title=f"👑 المتصدرين ({type} • {period})", description="\n".join(lines), color=THEME["gold"])
-    await interaction.response.send_message(embed=embed)
+    embed = discord.Embed(title=f"👑 المتصدرين ({board_type} • {period})", description="\n".join(lines), color=THEME["gold"])
+    await ctx.send(embed=embed)
 
 
-admin_group = app_commands.Group(name="battle-admin", description="لوحة إدارة المواجهات والهدايا")
+@bot.group(name="admin", invoke_without_command=True)
+async def cmd_admin(ctx: commands.Context) -> None:
+    """إدارة المواجهات: &admin status|duration|share|end-battle|add-gift"""
+    await ctx.reply(
+        f"الأوامر الإدارية:\n"
+        f"`{COMMAND_PREFIX}admin status true|false`\n"
+        f"`{COMMAND_PREFIX}admin duration <seconds>`\n"
+        f"`{COMMAND_PREFIX}admin share <0-1>`\n"
+        f"`{COMMAND_PREFIX}admin end-battle <id>`\n"
+        f"`{COMMAND_PREFIX}admin add-gift <name> <emoji> <price>`"
+    )
 
 
-@admin_group.command(name="status", description="تفعيل أو إيقاف النظام")
-async def admin_status(interaction: discord.Interaction, enabled: bool) -> None:
-    if not is_admin(interaction):
-        await interaction.response.send_message("غير مصرح.", ephemeral=True)
+@cmd_admin.command(name="status")
+async def admin_status(ctx: commands.Context, enabled: bool) -> None:
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
         return
     await set_setting("system_enabled", "true" if enabled else "false")
-    await audit(interaction.user.id, "SET_STATUS", {"enabled": enabled})
-    await interaction.response.send_message(f"تم {'التفعيل' if enabled else 'الإيقاف'}.", ephemeral=True)
+    await audit(ctx.author.id, "SET_STATUS", {"enabled": enabled})
+    await ctx.reply(f"تم {'التفعيل' if enabled else 'الإيقاف'}.")
 
 
-@admin_group.command(name="duration", description="مدة الجولة بالثواني")
-async def admin_duration(interaction: discord.Interaction, seconds: int) -> None:
-    if not is_admin(interaction):
-        await interaction.response.send_message("غير مصرح.", ephemeral=True)
+@cmd_admin.command(name="duration")
+async def admin_duration(ctx: commands.Context, seconds: int) -> None:
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
         return
-    await set_setting("battle_duration_sec", str(max(30, seconds)))
-    await interaction.response.send_message(f"تم ضبط المدة إلى {seconds} ثانية.", ephemeral=True)
+    sec = max(30, seconds)
+    await set_setting("battle_duration_sec", str(sec))
+    await ctx.reply(f"تم ضبط المدة إلى {sec} ثانية.")
 
 
-@admin_group.command(name="share", description="نسبة الفائز (0 إلى 1)")
-async def admin_share(interaction: discord.Interaction, ratio: float) -> None:
-    if not is_admin(interaction):
-        await interaction.response.send_message("غير مصرح.", ephemeral=True)
+@cmd_admin.command(name="share")
+async def admin_share(ctx: commands.Context, ratio: float) -> None:
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
         return
-    await set_setting("winner_share", str(min(1.0, max(0.0, ratio))))
-    await interaction.response.send_message(f"تم ضبط النسبة إلى {ratio}.", ephemeral=True)
+    val = min(1.0, max(0.0, ratio))
+    await set_setting("winner_share", str(val))
+    await ctx.reply(f"تم ضبط النسبة إلى {val}.")
 
 
-@admin_group.command(name="end-battle", description="إنهاء مواجهة يدوياً")
-async def admin_end_battle(interaction: discord.Interaction, battle_id: int) -> None:
-    if not is_admin(interaction):
-        await interaction.response.send_message("غير مصرح.", ephemeral=True)
+@cmd_admin.command(name="end-battle")
+async def admin_end_battle(ctx: commands.Context, battle_id: int) -> None:
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
         return
     await bot.finish_battle(battle_id)
-    await interaction.response.send_message(f"تم إنهاء المواجهة #{battle_id}.", ephemeral=True)
+    await ctx.reply(f"تم إنهاء المواجهة #{battle_id}.")
 
 
-@admin_group.command(name="add-gift", description="إضافة هدية جديدة")
-async def admin_add_gift(interaction: discord.Interaction, name: str, emoji: str, price: int) -> None:
+@cmd_admin.command(name="add-gift")
+async def admin_add_gift(ctx: commands.Context, name: str, emoji: str, price: int) -> None:
     assert pool is not None
-    if not is_admin(interaction):
-        await interaction.response.send_message("غير مصرح.", ephemeral=True)
+    if not is_admin_ctx(ctx):
+        await ctx.reply("غير مصرح.")
         return
     tier = "EXCLUSIVE" if price >= 1000 else "STANDARD"
     await pool.execute("INSERT INTO gifts (name, emoji, price, tier) VALUES ($1, $2, $3, $4)", name, emoji, price, tier)
-    await interaction.response.send_message(f"تمت إضافة {emoji} {name}.", ephemeral=True)
+    await ctx.reply(f"تمت إضافة {emoji} {name}.")
 
-
-bot.tree.add_command(admin_group)
 
 if __name__ == "__main__":
     bot.run(DISCORD_TOKEN)
