@@ -70,9 +70,7 @@ async def safe_defer(interaction: discord.Interaction, ephemeral: bool = True) -
     try:
         await interaction.response.defer(ephemeral=ephemeral)
         return True
-    except discord.NotFound:
-        return False
-    except discord.HTTPException:
+    except (discord.NotFound, discord.HTTPException):
         return False
 
 
@@ -82,9 +80,7 @@ async def safe_reply(interaction: discord.Interaction, *, ephemeral: bool = True
             await interaction.followup.send(ephemeral=ephemeral, **kwargs)
         else:
             await interaction.response.send_message(ephemeral=ephemeral, **kwargs)
-    except discord.NotFound:
-        pass
-    except discord.HTTPException:
+    except (discord.NotFound, discord.HTTPException):
         pass
 
 
@@ -362,8 +358,32 @@ async def render_leaderboard_card(guild: discord.Guild) -> discord.File:
 
 
 # ==============================================================================
-# Database
+# Database (with automatic legacy schema migration)
 # ==============================================================================
+
+async def _column_type(conn: asyncpg.Connection, table: str, column: str) -> Optional[str]:
+    row = await conn.fetchrow(
+        """
+        SELECT data_type FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+        """,
+        table,
+        column,
+    )
+    return str(row["data_type"]).lower() if row else None
+
+
+async def _migrate_text_id_to_bigint(conn: asyncpg.Connection, table: str, column: str) -> None:
+    col_type = await _column_type(conn, table, column)
+    if col_type in {"text", "character varying"}:
+        try:
+            await conn.execute(
+                f"ALTER TABLE {table} ALTER COLUMN {column} TYPE BIGINT USING NULLIF(regexp_replace({column}, '[^0-9]', '', 'g'), '')::BIGINT"
+            )
+            print(f"[SUDANSHIP] Migrated {table}.{column} from {col_type} to BIGINT")
+        except Exception as e:
+            print(f"[SUDANSHIP] Migration warning on {table}.{column}: {e}")
+
 
 async def init_db(pool: asyncpg.Pool) -> None:
     async with pool.acquire() as conn:
@@ -400,11 +420,30 @@ async def init_db(pool: asyncpg.Pool) -> None:
                 battle_duration_sec INT NOT NULL DEFAULT 300,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
-            ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS history_log_channel_id BIGINT;
-            ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS leaderboard_message_id BIGINT;
-            ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS shop_channel_id BIGINT;
-            ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS shop_message_id BIGINT;
+            """
+        )
 
+        # Ensure all guild_config columns exist on legacy databases
+        for col_sql in [
+            "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS battle_announce_channel_id BIGINT",
+            "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS tx_log_channel_id BIGINT",
+            "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS shop_log_channel_id BIGINT",
+            "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS history_log_channel_id BIGINT",
+            "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS leaderboard_channel_id BIGINT",
+            "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS leaderboard_message_id BIGINT",
+            "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS shop_channel_id BIGINT",
+            "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS shop_message_id BIGINT",
+            "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS battle_duration_sec INT NOT NULL DEFAULT 300",
+        ]:
+            await conn.execute(col_sql)
+
+        # Migrate any legacy TEXT IDs to BIGINT so asyncpg never raises expected str, got int
+        await _migrate_text_id_to_bigint(conn, "users", "user_id")
+        await _migrate_text_id_to_bigint(conn, "user_inventory", "user_id")
+        await _migrate_text_id_to_bigint(conn, "guild_config", "guild_id")
+
+        await conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS ledger (
                 id SERIAL PRIMARY KEY,
                 guild_id BIGINT,
@@ -477,6 +516,7 @@ async def init_db(pool: asyncpg.Pool) -> None:
             );
             """
         )
+
         for idx, (key, emoji, name, price) in enumerate(DEFAULT_GIFTS):
             await conn.execute(
                 """
@@ -856,11 +896,11 @@ async def send_wallet_embed(interaction: discord.Interaction) -> None:
             )
     except Exception as e:
         print(f"[SUDANSHIP] wallet db error: {e}")
-        await safe_reply(interaction, content="❌ تعذر قراءة المحفظة حالياً، حاول مرة أخرى.", ephemeral=True)
+        await safe_reply(interaction, content="يا زول المحفظة فيها مشكلة في قاعدة البيانات حالياً، جرب بعد شوية.", ephemeral=True)
         return
 
     bal = int(u["balance"]) if u else 0
-    gifts_txt = "\n".join(f"{r['emoji']} | {int(r['price']):,} عملة (x{int(r['qty'])})" for r in inv_rows) if inv_rows else "لا توجد هدايا حالياً."
+    gifts_txt = "\n".join(f"{r['emoji']} | {int(r['price']):,} عملة (x{int(r['qty'])})" for r in inv_rows) if inv_rows else "ما عندك هدايا حالياً."
     embed = discord.Embed(title=interaction.user.display_name, color=discord.Color.gold())
     embed.set_thumbnail(url=interaction.user.display_avatar.url)
     embed.add_field(name="عملاتك", value=f"{bal:,} عملات", inline=False)
@@ -884,24 +924,24 @@ class BattleInviteView(discord.ui.View):
         async with bot.db.acquire() as conn:
             inv = await conn.fetchrow("SELECT * FROM battle_invites WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1")
             if not inv:
-                await safe_reply(interaction, content="❌ لا توجد دعوة معلقة.", ephemeral=True)
+                await safe_reply(interaction, content="ما في دعوة معلقة.", ephemeral=True)
                 return
             guild = bot.get_guild(int(inv["guild_id"]))
             if not guild:
                 return
             if guild.id in bot.active_battles:
-                await safe_reply(interaction, content="عذرا هناك جولة الآن انتظر 5 دقائق.", ephemeral=True)
+                await safe_reply(interaction, content="في جولة شغالة هسه، انتظر شوية.", ephemeral=True)
                 return
             accepted = [int(u) for u in inv["accepted_ids"]]
             if int(interaction.user.id) not in accepted:
                 accepted.append(int(interaction.user.id))
             if not set(int(u) for u in inv["team_b"]).issubset(set(accepted)):
                 await conn.execute("UPDATE battle_invites SET accepted_ids = $2 WHERE invite_id = $1", str(inv["invite_id"]), accepted)
-                await safe_reply(interaction, content="✅ تم تسجيل تأكيدك، بانتظار بقية الطرف.", ephemeral=True)
+                await safe_reply(interaction, content="تمام، سجلنا تأكيدك ومستنيين الباقي.", ephemeral=True)
                 return
             await conn.execute("UPDATE battle_invites SET status = 'accepted', accepted_ids = $2 WHERE invite_id = $1", str(inv["invite_id"]), accepted)
 
-        await safe_reply(interaction, content="✅ تم تأكيد المواجهة! جاري البدء...", ephemeral=True)
+        await safe_reply(interaction, content="يلا بينا! المواجهة بدأت 🔥", ephemeral=True)
         ch = bot.get_channel(int(inv["origin_channel_id"]))
         await start_battle_now(guild, ch, str(inv["mode"]), [int(u) for u in inv["team_a"]], [int(u) for u in inv["team_b"]])
 
@@ -913,7 +953,7 @@ class BattleInviteView(discord.ui.View):
         async with bot.db.acquire() as conn:
             inv = await conn.fetchrow("SELECT * FROM battle_invites WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1")
             if not inv:
-                await safe_reply(interaction, content="❌ لا توجد دعوة معلقة.", ephemeral=True)
+                await safe_reply(interaction, content="ما في دعوة معلقة.", ephemeral=True)
                 return
             await conn.execute("UPDATE battle_invites SET status = 'declined' WHERE invite_id = $1", str(inv["invite_id"]))
         try:
@@ -939,7 +979,7 @@ class DuoOpponentsSelectView(discord.ui.View):
         team_a = [self.challenger_id, self.partner_id]
         team_b = [int(u.id) for u in select.values]
         if set(team_a) & set(team_b):
-            await safe_reply(interaction, content="❌ لا يمكن تكرار نفس العضو في الفريقين.", ephemeral=True)
+            await safe_reply(interaction, content="ما ينفع نفس العضو يكون في الفريقين.", ephemeral=True)
             return
         inv_id = f"INV-{int(time.time())}-{random.randint(100, 999)}"
         async with bot.db.acquire() as conn:
@@ -965,9 +1005,9 @@ class DuoPartnerSelectView(discord.ui.View):
     async def pick_partner(self, interaction: discord.Interaction, select: discord.ui.UserSelect) -> None:
         partner = select.values[0]
         if int(partner.id) == self.challenger_id or partner.bot:
-            await safe_reply(interaction, content="❌ اختر زميلاً صالحاً.", ephemeral=True)
+            await safe_reply(interaction, content="اختار زميل صح.", ephemeral=True)
             return
-        embed = discord.Embed(title="الخطوة 2: اختر الخصمين", description="حدد العضوين الذين ستواجهانهم من السيرفر.", color=discord.Color.dark_theme())
+        embed = discord.Embed(title="الخطوة 2: اختر الخصمين", description="حدد العضوين اللي حتواجهونهم.", color=discord.Color.dark_theme())
         await safe_reply(
             interaction,
             embed=embed,
@@ -987,7 +1027,7 @@ class SoloOpponentSelectView(discord.ui.View):
         assert interaction.guild is not None and bot.db is not None
         opp = select.values[0]
         if int(opp.id) == self.challenger_id or opp.bot:
-            await safe_reply(interaction, content="❌ اختر منافساً صالحاً.", ephemeral=True)
+            await safe_reply(interaction, content="اختار منافس صح.", ephemeral=True)
             return
         team_a = [self.challenger_id]
         team_b = [int(opp.id)]
@@ -1010,7 +1050,7 @@ async def send_invite_notifications(interaction: discord.Interaction, team_a: Li
     challenger = interaction.user
     embed = discord.Embed(
         title="⚔️ دعوة مواجهة BATTLE",
-        description=f"**{challenger.display_name}** يدعوك لمواجهة BATTLE الآن!",
+        description=f"**{challenger.display_name}** مناديك لمواجهة BATTLE هسه!",
         color=discord.Color.dark_theme(),
     )
     embed.set_thumbnail(url=challenger.display_avatar.url)
@@ -1028,7 +1068,7 @@ async def send_invite_notifications(interaction: discord.Interaction, team_a: Li
         mentions = " ".join(f"<@{u}>" for u in set(team_a + failed_dm))
         await safe_reply(interaction, content=f"{mentions} — أكّد أو ارفض {label} هنا:", embed=embed, view=BattleInviteView(), ephemeral=False)
     else:
-        await safe_reply(interaction, content="✅ تم إرسال الدعوة في الخاص بنجاح.", ephemeral=True)
+        await safe_reply(interaction, content="رسلنا الدعوة في الخاص ✅", ephemeral=True)
 
 
 class BattlePanelView(discord.ui.View):
@@ -1040,12 +1080,12 @@ class BattlePanelView(discord.ui.View):
         if not interaction.guild:
             return
         if interaction.guild.id in bot.active_battles:
-            await safe_reply(interaction, content="عذرا هناك جولة الآن انتظر 5 دقائق.", ephemeral=True)
+            await safe_reply(interaction, content="في جولة شغالة هسه، انتظر شوية.", ephemeral=True)
             return
         if int(interaction.user.id) in bot.busy_players:
-            await safe_reply(interaction, content="عذرا أنت تلعب جولة الآن.", ephemeral=True)
+            await safe_reply(interaction, content="أنت أصلاً لاعب في جولة هسه.", ephemeral=True)
             return
-        embed = discord.Embed(title="اختر المنافس", description="حدد العضو الذي تريد مواجهته من السيرفر.", color=discord.Color.dark_theme())
+        embed = discord.Embed(title="اختر المنافس", description="حدد العضو اللي حتواجهو.", color=discord.Color.dark_theme())
         await safe_reply(interaction, embed=embed, view=SoloOpponentSelectView(int(interaction.user.id), int(interaction.channel_id or 0)), ephemeral=True)
 
     @discord.ui.button(label="مواجهة ثنائية", style=discord.ButtonStyle.secondary, custom_id="sdn_btn_duo", row=0)
@@ -1053,12 +1093,12 @@ class BattlePanelView(discord.ui.View):
         if not interaction.guild:
             return
         if interaction.guild.id in bot.active_battles:
-            await safe_reply(interaction, content="عذرا هناك جولة الآن انتظر 5 دقائق.", ephemeral=True)
+            await safe_reply(interaction, content="في جولة شغالة هسه، انتظر شوية.", ephemeral=True)
             return
         if int(interaction.user.id) in bot.busy_players:
-            await safe_reply(interaction, content="عذرا أنت تلعب جولة الآن.", ephemeral=True)
+            await safe_reply(interaction, content="أنت أصلاً لاعب في جولة هسه.", ephemeral=True)
             return
-        embed = discord.Embed(title="الخطوة 1: اختر زميلك", description="حدد زميلك في الفريق الثنائي من السيرفر.", color=discord.Color.dark_theme())
+        embed = discord.Embed(title="الخطوة 1: اختر زميلك", description="حدد زميلك في الفريق الثنائي.", color=discord.Color.dark_theme())
         await safe_reply(interaction, embed=embed, view=DuoPartnerSelectView(int(interaction.user.id), int(interaction.channel_id or 0)), ephemeral=True)
 
     @discord.ui.button(label="مواجهة عشوائية", style=discord.ButtonStyle.secondary, custom_id="sdn_btn_random", row=0)
@@ -1066,21 +1106,21 @@ class BattlePanelView(discord.ui.View):
         if not interaction.guild:
             return
         if interaction.guild.id in bot.active_battles:
-            await safe_reply(interaction, content="عذرا هناك جولة الآن انتظر 5 دقائق.", ephemeral=True)
+            await safe_reply(interaction, content="في جولة شغالة هسه، انتظر شوية.", ephemeral=True)
             return
         if int(interaction.user.id) in bot.busy_players:
-            await safe_reply(interaction, content="عذرا أنت تلعب جولة الآن.", ephemeral=True)
+            await safe_reply(interaction, content="أنت أصلاً لاعب في جولة هسه.", ephemeral=True)
             return
         uid = int(interaction.user.id)
         for idx, (q_uid, q_gid, _) in enumerate(bot.random_queue):
             if int(q_gid) == int(interaction.guild.id) and int(q_uid) != uid:
                 bot.random_queue.pop(idx)
-                await safe_reply(interaction, content="🎲 تم إيجاد منافس! جاري بدء المواجهة...", ephemeral=True)
+                await safe_reply(interaction, content="لقينا ليك منافس 🎲 يلا نبدأ!", ephemeral=True)
                 await start_battle_now(interaction.guild, interaction.channel, "solo", [int(q_uid)], [uid])
                 return
         if not any(int(q_uid) == uid for q_uid, _, _ in bot.random_queue):
             bot.random_queue.append((uid, int(interaction.guild.id), int(interaction.channel_id or 0)))
-        await safe_reply(interaction, content="انتظر عضو وسوف نعلن.", ephemeral=True)
+        await safe_reply(interaction, content="انتظر عضو وبنعلن طوالي.", ephemeral=True)
 
     @discord.ui.button(label="محفظة", style=discord.ButtonStyle.secondary, custom_id="sdn_btn_wallet", row=1)
     async def wallet_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -1090,7 +1130,7 @@ class BattlePanelView(discord.ui.View):
     async def coins_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         embed = discord.Embed(
             title="🪙 جمع العملات — SUDANSHIP",
-            description="مرحبا بك يا عضو sudanship عشان تجمع عملات:\nكل ساعة في voice عندك 10 عملات وعندنا شحن لكن ليها شروط تاني إذا حابب افتح ticket وشكرا.",
+            description="يا هلا بيك في sudanship:\nكل ساعة في الفويس بتاخد 10 عملات، ولو عايز شحن افتح تكت.",
             color=discord.Color.gold(),
         )
         await safe_reply(interaction, embed=embed, ephemeral=True)
@@ -1104,7 +1144,7 @@ class ActiveBattleView(discord.ui.View):
     async def send_gift_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         assert bot.db is not None
         if not interaction.guild or interaction.guild.id not in bot.active_battles:
-            await safe_reply(interaction, content="❌ تم إغلاق استقبال الهدايا لانتهاء الجولة.", ephemeral=True)
+            await safe_reply(interaction, content="الجولة خلصت، قفلنا الهدايا.", ephemeral=True)
             return
         battle = bot.active_battles[interaction.guild.id]
         async with bot.db.acquire() as conn:
@@ -1119,7 +1159,7 @@ class ActiveBattleView(discord.ui.View):
                 int(interaction.user.id),
             )
         if not rows:
-            await safe_reply(interaction, content="عذرا ليس لديك هدايا.", ephemeral=True)
+            await safe_reply(interaction, content="ما عندك هدايا في محفظتك هسه.", ephemeral=True)
             return
         gift_options = [discord.SelectOption(label=f"{r['emoji']} | {int(r['price']):,} عملة (x{int(r['qty'])})", value=str(r["item_key"])) for r in rows[:25]]
         players = [int(uid) for uid in set(battle["team_a"] + battle["team_b"]) if int(uid) != int(interaction.user.id)]
@@ -1130,7 +1170,7 @@ class ActiveBattleView(discord.ui.View):
             player_options.append(discord.SelectOption(label=label[:100], value=str(uid)))
         await safe_reply(
             interaction,
-            content="اختر الهدية واللاعب المشارك في المواجهة:",
+            content="اختار الهدية واللاعب اللي عايز تدعمو:",
             view=InventoryGiftSelectView(gift_options, player_options),
             ephemeral=True,
         )
@@ -1142,12 +1182,12 @@ class InventoryGiftSelectView(discord.ui.View):
         self.selected_item_key: Optional[str] = None
         self.selected_recipient_id: Optional[int] = None
 
-        gift_sel = discord.ui.Select(placeholder="اختر هدية من مخزونك...", options=gift_options, row=0)
+        gift_sel = discord.ui.Select(placeholder="اختار هدية من مخزونك...", options=gift_options, row=0)
         gift_sel.callback = self.on_gift
         self.add_item(gift_sel)
 
         if player_options:
-            player_sel = discord.ui.Select(placeholder="اختر اللاعب المستهدف...", options=player_options, row=1)
+            player_sel = discord.ui.Select(placeholder="اختار اللاعب المستهدف...", options=player_options, row=1)
             player_sel.callback = self.on_player
             self.add_item(player_sel)
 
@@ -1163,10 +1203,10 @@ class InventoryGiftSelectView(discord.ui.View):
         assert interaction.guild is not None and bot.db is not None
         battle = bot.active_battles.get(interaction.guild.id)
         if not battle:
-            await safe_reply(interaction, content="❌ تم إغلاق استقبال الهدايا لانتهاء الجولة.", ephemeral=True)
+            await safe_reply(interaction, content="الجولة خلصت، قفلنا الهدايا.", ephemeral=True)
             return
         if not self.selected_item_key:
-            await safe_reply(interaction, content="اختر الهدية أولاً.", ephemeral=True)
+            await safe_reply(interaction, content="اختار الهدية أول.", ephemeral=True)
             return
         uid = int(interaction.user.id)
         team_a, team_b = [int(u) for u in battle["team_a"]], [int(u) for u in battle["team_b"]]
@@ -1175,7 +1215,7 @@ class InventoryGiftSelectView(discord.ui.View):
             fallback_team = "B" if uid in team_a else "A"
             recipient = (team_a if fallback_team == "A" else team_b)[0]
         if recipient == uid:
-            await safe_reply(interaction, content="❌ ممنوع إرسال هدية لنفسك.", ephemeral=True)
+            await safe_reply(interaction, content="ما ينفع تدعم نفسك يا زول.", ephemeral=True)
             return
 
         target_team = "A" if recipient in team_a else "B"
@@ -1184,7 +1224,7 @@ class InventoryGiftSelectView(discord.ui.View):
             async with conn.transaction():
                 inv = await conn.fetchrow("SELECT qty FROM user_inventory WHERE user_id = $1 AND item_key = $2", uid, self.selected_item_key)
                 if not inv or int(inv["qty"]) <= 0:
-                    await safe_reply(interaction, content="عذرا ليس لديك هدايا.", ephemeral=True)
+                    await safe_reply(interaction, content="ما عندك هدايا في محفظتك.", ephemeral=True)
                     return
                 item = await conn.fetchrow("SELECT emoji, name, price FROM shop_items WHERE item_key = $1", self.selected_item_key)
                 if not item:
@@ -1207,7 +1247,7 @@ class InventoryGiftSelectView(discord.ui.View):
                     f"{item['emoji']} {item['name']} في {battle['battle_id']}",
                 )
         await send_unified_log(interaction.guild.id, "🎁 دعم مواجهة", f"<@{uid}> أرسل {item['emoji']} **{item['name']}** إلى <@{recipient}> (`{price:,}` عملة).", shop=True)
-        await safe_reply(interaction, content=f"✅ تم إرسال الهدية إلى <@{recipient}> وإضافة `{price:,}` دعم للفريق **{target_team}**.", ephemeral=True)
+        await safe_reply(interaction, content=f"وصلت الهدية لـ <@{recipient}> ✅ وزدنا `{price:,}` دعم للفريق **{target_team}**.", ephemeral=True)
 
 
 class ShopPanelView(discord.ui.View):
@@ -1237,13 +1277,13 @@ class ShopPanelView(discord.ui.View):
                     await ensure_user(conn, uid)
                     item = await conn.fetchrow("SELECT name, price, active FROM shop_items WHERE item_key = $1", str(key))
                     if not item or not item["active"]:
-                        await safe_reply(interaction, content="❌ هذه الهدية غير متاحة حالياً.", ephemeral=True)
+                        await safe_reply(interaction, content="الهدية دي ما متاحة هسه.", ephemeral=True)
                         return
                     price = int(item["price"])
                     u = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", uid)
                     bal = int(u["balance"]) if u else 0
                     if bal < price:
-                        await safe_reply(interaction, content=f"عذرا ليس لديك عملات (عملاتك: {bal:,}).", ephemeral=True)
+                        await safe_reply(interaction, content=f"عملاتك ما كافية (رصيدك: {bal:,}).", ephemeral=True)
                         return
                     new_bal = bal - price
                     await conn.execute("UPDATE users SET balance = $2 WHERE user_id = $1", uid, new_bal)
@@ -1261,7 +1301,7 @@ class ShopPanelView(discord.ui.View):
                     )
             if interaction.guild:
                 await send_unified_log(interaction.guild.id, "🛒 شراء هدية", f"<@{uid}> اشترى {emoji} **{item['name']}** بسعر `{price:,}` عملة.", shop=True)
-            await safe_reply(interaction, content=f"تم الشراء ✅ ({emoji} | {price:,} عملة) — عملاتك المتبقية: {new_bal:,}", ephemeral=True)
+            await safe_reply(interaction, content=f"تم الشراء ✅ ({emoji} | {price:,} عملة) — الباقي: {new_bal:,}", ephemeral=True)
         return callback
 
 
@@ -1276,10 +1316,10 @@ class AdminChargeModal(discord.ui.Modal, title="شحن أو خصم رصيد"):
             uid = parse_user_id_loose(self.user_id.value)
             amt = parse_int_loose(self.amount.value)
         except ValueError:
-            await safe_reply(interaction, content="❌ تأكد من إدخال ID صحيح ورقم صحيح.", ephemeral=True)
+            await safe_reply(interaction, content="اكتب ID صح ورقم صح.", ephemeral=True)
             return
         new_bal = await add_coins(uid, amt, "ADMIN_CHARGE", guild_id=interaction.guild.id, actor_id=interaction.user.id, details="شحن إداري", count_as_reward=amt > 0)
-        await safe_reply(interaction, content=f"✅ تم التنفيذ لـ <@{uid}>. الرصيد الحالي: `{new_bal:,}`.", ephemeral=True)
+        await safe_reply(interaction, content=f"تم الشحن لـ <@{uid}> ✅ رصيدو هسه: `{new_bal:,}`.", ephemeral=True)
 
 
 class AdminResetModal(discord.ui.Modal, title="تصفير رصيد ومخزون عضو"):
@@ -1290,14 +1330,14 @@ class AdminResetModal(discord.ui.Modal, title="تصفير رصيد ومخزون 
         try:
             uid = parse_user_id_loose(self.user_id.value)
         except ValueError:
-            await safe_reply(interaction, content="❌ أدخل ID صحيحاً.", ephemeral=True)
+            await safe_reply(interaction, content="اكتب ID صح.", ephemeral=True)
             return
         async with bot.db.acquire() as conn:
             await ensure_user(conn, uid)
             await conn.execute("UPDATE users SET balance = 0, total_rewards = 0, weekly_score = 0 WHERE user_id = $1", uid)
             await conn.execute("DELETE FROM user_inventory WHERE user_id = $1", uid)
         await send_unified_log(interaction.guild.id, "🧹 تصفير", f"تم تصفير <@{uid}> بواسطة <@{interaction.user.id}>.")
-        await safe_reply(interaction, content=f"✅ تم تصفير <@{uid}>.", ephemeral=True)
+        await safe_reply(interaction, content=f"صفّرنا <@{uid}> ✅", ephemeral=True)
 
 
 class AdminDurationModal(discord.ui.Modal, title="تحديد مدة الجولات (بالدقائق)"):
@@ -1311,10 +1351,10 @@ class AdminDurationModal(discord.ui.Modal, title="تحديد مدة الجولا
             if mins < 1 or mins > 120:
                 raise ValueError
         except ValueError:
-            await safe_reply(interaction, content="❌ أدخل رقماً بين 1 و 120.", ephemeral=True)
+            await safe_reply(interaction, content="اكتب رقم بين 1 و 120.", ephemeral=True)
             return
         await set_guild_field(interaction.guild.id, "battle_duration_sec", mins * 60)
-        await safe_reply(interaction, content=f"✅ تم تحديد مدة الجولات {mins} دقيقة.", ephemeral=True)
+        await safe_reply(interaction, content=f"ضبطنا مدة الجولة {mins} دقيقة ✅", ephemeral=True)
 
 
 class AdminAddGiftModal(discord.ui.Modal, title="إضافة أو تحديث هدية"):
@@ -1327,7 +1367,7 @@ class AdminAddGiftModal(discord.ui.Modal, title="إضافة أو تحديث هد
         try:
             price_val = parse_int_loose(self.price.value)
         except ValueError:
-            await safe_reply(interaction, content="❌ السعر يجب أن يكون رقماً.", ephemeral=True)
+            await safe_reply(interaction, content="السعر لازم يكون رقم.", ephemeral=True)
             return
         key = f"custom_{abs(hash(self.emoji.value.strip())) % 100000}"
         async with bot.db.acquire() as conn:
@@ -1340,8 +1380,8 @@ class AdminAddGiftModal(discord.ui.Modal, title="إضافة أو تحديث هد
             )
         if interaction.guild:
             await refresh_shop_message(interaction.guild)
-            await send_unified_log(interaction.guild.id, "✨ تحديث المتجر", f"تمت إضافة/تحديث الهدية {self.emoji.value.strip()} **{self.name.value.strip()}** بسعر `{price_val:,}`.", shop=True)
-        await safe_reply(interaction, content=f"✅ تم حفظ الهدية {self.emoji.value.strip()} | {price_val:,} عملة وتحديث المتجر.", ephemeral=True)
+            await send_unified_log(interaction.guild.id, "✨ تحديث المتجر", f"أضفنا/حدثنا الهدية {self.emoji.value.strip()} **{self.name.value.strip()}** بسعر `{price_val:,}`.", shop=True)
+        await safe_reply(interaction, content=f"حفظنا الهدية {self.emoji.value.strip()} | {price_val:,} عملة وحدثنا المتجر ✅", ephemeral=True)
 
 
 class AdminPanelView(discord.ui.View):
@@ -1350,7 +1390,7 @@ class AdminPanelView(discord.ui.View):
 
     async def _check_admin(self, interaction: discord.Interaction) -> bool:
         if not interaction.user.guild_permissions.administrator:
-            await safe_reply(interaction, content="❌ هذا القسم للأدمن فقط.", ephemeral=True)
+            await safe_reply(interaction, content="ده للأدمن بس يا زول.", ephemeral=True)
             return False
         return True
 
@@ -1379,7 +1419,7 @@ class AdminPanelView(discord.ui.View):
         if not await self._check_admin(interaction) or not interaction.guild:
             return
         res = await finish_battle(interaction.guild.id, forced=True)
-        await safe_reply(interaction, content="✅ تم إنهاء الجولة." if res else "❌ لا توجد جولة نشطة.", ephemeral=True)
+        await safe_reply(interaction, content="نهينا الجولة ✅" if res else "ما في جولة شغالة.", ephemeral=True)
 
 
 # ==============================================================================
@@ -1437,7 +1477,7 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
     if isinstance(error, commands.MissingPermissions):
-        await ctx.send("❌ هذا الأمر للأدمن فقط.", delete_after=10)
+        await ctx.send("ده للأدمن بس يا زول.", delete_after=10)
         return
     if isinstance(error, commands.CommandNotFound):
         return
@@ -1476,7 +1516,7 @@ async def leaderboard_cmd(ctx: commands.Context) -> None:
 async def announce_cmd(ctx: commands.Context, *, kind: str = "مواجهة") -> None:
     assert ctx.guild is not None
     await set_guild_field(ctx.guild.id, "battle_announce_channel_id", ctx.channel.id)
-    await ctx.send(f"✅ تم اعتماد هذه القناة لإعلانات ({kind}).")
+    await ctx.send(f"اعتمدنا الروم ده لإعلانات ({kind}) ✅")
 
 
 @bot.command(name="لوق")
@@ -1485,7 +1525,7 @@ async def log_cmd(ctx: commands.Context, *, kind: str = "معاملات") -> Non
     assert ctx.guild is not None
     await set_guild_field(ctx.guild.id, "tx_log_channel_id", ctx.channel.id)
     await set_guild_field(ctx.guild.id, "shop_log_channel_id", ctx.channel.id)
-    await ctx.send("✅ تم اعتماد هذه القناة للوق المعاملات والمشتريات.")
+    await ctx.send("اعتمدنا الروم ده للوق المعاملات والمشتريات ✅")
 
 
 @bot.command(name="سجل")
@@ -1496,7 +1536,7 @@ async def history_cmd(ctx: commands.Context, limit: int = 8) -> None:
     async with bot.db.acquire() as conn:
         rows = await conn.fetch("SELECT * FROM battle_history WHERE guild_id = $1 ORDER BY id DESC LIMIT $2", int(ctx.guild.id), limit)
     if not rows:
-        await ctx.send("📜 تم اعتماد هذه القناة لسجل المواجهات (لا توجد مواجهات مسجلة بعد).")
+        await ctx.send("📜 اعتمدنا الروم ده لسجل المواجهات (لسه ما في مواجهات مسجلة).")
         return
     embed = discord.Embed(title="📜 سجل المواجهات — SUDANSHIP", color=discord.Color.gold())
     for r in rows:
@@ -1517,18 +1557,18 @@ async def edit_history_cmd(ctx: commands.Context, battle_id: str, outcome: str, 
     assert ctx.guild is not None and bot.db is not None
     norm = outcome.strip().upper()
     if norm not in {"A", "B", "DRAW"}:
-        await ctx.send("❌ النتيجة يجب أن تكون `A` أو `B` أو `DRAW`.")
+        await ctx.send("النتيجة لازم تكون `A` أو `B` أو `DRAW`.")
         return
     try:
         sa = parse_int_loose(score_a)
         sb = parse_int_loose(score_b)
     except ValueError:
-        await ctx.send("❌ نقاط A و B يجب أن تكون أرقاماً.")
+        await ctx.send("نقاط A و B لازم تكون أرقام.")
         return
     async with bot.db.acquire() as conn:
         row = await conn.fetchrow("SELECT id FROM battle_history WHERE guild_id = $1 AND battle_id = $2", int(ctx.guild.id), str(battle_id))
         if not row:
-            await ctx.send("❌ لم يتم العثور على المواجهة في السجل.")
+            await ctx.send("ما لقينا المواجهة دي في السجل.")
             return
         reward = 0 if norm == "DRAW" else (sa if norm == "A" else sb)
         await conn.execute(
@@ -1539,7 +1579,7 @@ async def edit_history_cmd(ctx: commands.Context, battle_id: str, outcome: str, 
             reward,
             int(row["id"]),
         )
-    await ctx.send(f"✅ تم تعديل سجل المواجهة `{battle_id}` إلى `{norm}` (`{sa:,}` - `{sb:,}`).")
+    await ctx.send(f"عدلنا سجل `{battle_id}` لـ `{norm}` (`{sa:,}` - `{sb:,}`) ✅")
 
 
 @bot.command(name="اداره", aliases=["إدارة"])
@@ -1555,10 +1595,10 @@ async def charge_cmd(ctx: commands.Context, member: discord.Member, amount: str,
     try:
         amt = parse_int_loose(amount)
     except ValueError:
-        await ctx.send("❌ المبلغ يجب أن يكون رقماً صحيحاً.")
+        await ctx.send("المبلغ لازم يكون رقم صحيح.")
         return
     new_bal = await add_coins(member.id, amt, "ADMIN_CHARGE", guild_id=ctx.guild.id, actor_id=ctx.author.id, details=reason, count_as_reward=amt > 0)
-    await ctx.send(f"✅ تم شحن/تعديل رصيد {member.mention} بمقدار `{amt:+,}`. الرصيد الحالي: `{new_bal:,}`.")
+    await ctx.send(f"شحنّا لـ {member.mention} `{amt:+,}` ✅ رصيدو هسه: `{new_bal:,}`.")
 
 
 if __name__ == "__main__":
