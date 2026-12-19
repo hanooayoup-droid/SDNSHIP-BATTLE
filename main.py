@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import os
 import random
@@ -358,7 +359,7 @@ async def render_leaderboard_card(guild: discord.Guild) -> discord.File:
 
 
 # ==============================================================================
-# Database (with automatic legacy schema migration)
+# Database (with automatic legacy schema migration & inventory column recovery)
 # ==============================================================================
 
 async def _column_type(conn: asyncpg.Connection, table: str, column: str) -> Optional[str]:
@@ -383,6 +384,45 @@ async def _migrate_text_id_to_bigint(conn: asyncpg.Connection, table: str, colum
             print(f"[SUDANSHIP] Migrated {table}.{column} from {col_type} to BIGINT")
         except Exception as e:
             print(f"[SUDANSHIP] Migration warning on {table}.{column}: {e}")
+
+
+async def _ensure_inventory_schema(conn: asyncpg.Connection) -> None:
+    cols = {
+        str(r["column_name"]).lower()
+        for r in await conn.fetch(
+            """
+            SELECT column_name FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'user_inventory'
+            """
+        )
+    }
+    if not cols:
+        await conn.execute(
+            """
+            CREATE TABLE user_inventory (
+                user_id BIGINT NOT NULL,
+                item_key TEXT NOT NULL,
+                qty BIGINT NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, item_key)
+            );
+            """
+        )
+        return
+
+    if "item_key" not in cols:
+        legacy_col = next((c for c in ("gift_key", "item_id", "gift_id", "key", "code") if c in cols), None)
+        await conn.execute("ALTER TABLE user_inventory ADD COLUMN IF NOT EXISTS item_key TEXT")
+        if legacy_col:
+            await conn.execute(f"UPDATE user_inventory SET item_key = {legacy_col}::TEXT WHERE item_key IS NULL")
+        await conn.execute("UPDATE user_inventory SET item_key = 'unknown' WHERE item_key IS NULL")
+
+    if "qty" not in cols:
+        legacy_qty = next((c for c in ("quantity", "count", "amount") if c in cols), None)
+        await conn.execute("ALTER TABLE user_inventory ADD COLUMN IF NOT EXISTS qty BIGINT NOT NULL DEFAULT 0")
+        if legacy_qty:
+            await conn.execute(f"UPDATE user_inventory SET qty = COALESCE({legacy_qty}::BIGINT, 0)")
+
+    await _migrate_text_id_to_bigint(conn, "user_inventory", "user_id")
 
 
 async def init_db(pool: asyncpg.Pool) -> None:
@@ -423,7 +463,6 @@ async def init_db(pool: asyncpg.Pool) -> None:
             """
         )
 
-        # Ensure all guild_config columns exist on legacy databases
         for col_sql in [
             "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS battle_announce_channel_id BIGINT",
             "ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS tx_log_channel_id BIGINT",
@@ -437,10 +476,9 @@ async def init_db(pool: asyncpg.Pool) -> None:
         ]:
             await conn.execute(col_sql)
 
-        # Migrate any legacy TEXT IDs to BIGINT so asyncpg never raises expected str, got int
         await _migrate_text_id_to_bigint(conn, "users", "user_id")
-        await _migrate_text_id_to_bigint(conn, "user_inventory", "user_id")
         await _migrate_text_id_to_bigint(conn, "guild_config", "guild_id")
+        await _ensure_inventory_schema(conn)
 
         await conn.execute(
             """
@@ -514,8 +552,18 @@ async def init_db(pool: asyncpg.Pool) -> None:
                 active BOOLEAN NOT NULL DEFAULT TRUE,
                 sort_order INT NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS idx_users_wins ON users (wins DESC);
+            CREATE INDEX IF NOT EXISTS idx_users_weekly ON users (weekly_score DESC);
+            CREATE INDEX IF NOT EXISTS idx_users_rewards ON users (total_rewards DESC);
+            CREATE INDEX IF NOT EXISTS idx_battle_invites_guild_status ON battle_invites (guild_id, status, created_at DESC);
             """
         )
+
+        await _migrate_text_id_to_bigint(conn, "ledger", "guild_id")
+        await _migrate_text_id_to_bigint(conn, "ledger", "actor_id")
+        await _migrate_text_id_to_bigint(conn, "ledger", "target_id")
+        await _migrate_text_id_to_bigint(conn, "battle_invites", "guild_id")
+        await _migrate_text_id_to_bigint(conn, "battle_invites", "challenger_id")
 
         for idx, (key, emoji, name, price) in enumerate(DEFAULT_GIFTS):
             await conn.execute(
@@ -588,7 +636,15 @@ async def send_unified_log(guild_id: int, title: str, description: str, shop: bo
             pass
 
 
-async def add_coins(target_id: int, amount: int, entry_type: str, guild_id: Optional[int] = None, actor_id: Optional[int] = None, details: str = "", count_as_reward: bool = False) -> int:
+async def add_coins(
+    target_id: int,
+    amount: int,
+    entry_type: str,
+    guild_id: Optional[int] = None,
+    actor_id: Optional[int] = None,
+    details: str = "",
+    count_as_reward: bool = False,
+) -> int:
     assert bot.db is not None
     tid = int(target_id)
     amt = int(amount)
@@ -880,26 +936,47 @@ async def send_wallet_embed(interaction: discord.Interaction) -> None:
     if not await safe_defer(interaction, ephemeral=True):
         return
     uid = int(interaction.user.id)
+    bal = 0
+    inv_rows = []
     try:
         async with bot.db.acquire() as conn:
             await ensure_user(conn, uid)
             u = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", uid)
-            inv_rows = await conn.fetch(
-                """
-                SELECT s.emoji, s.price, inv.qty
-                FROM user_inventory inv
-                JOIN shop_items s ON s.item_key = inv.item_key
-                WHERE inv.user_id = $1 AND inv.qty > 0
-                ORDER BY s.price ASC
-                """,
-                uid,
+            bal = int(u["balance"]) if u else 0
+
+            inv_cols = {
+                str(r["column_name"]).lower()
+                for r in await conn.fetch(
+                    """
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'user_inventory'
+                    """
+                )
+            }
+            key_col = "item_key" if "item_key" in inv_cols else next(
+                (c for c in ("gift_key", "item_id", "gift_id", "key", "code") if c in inv_cols),
+                None,
             )
+            qty_col = "qty" if "qty" in inv_cols else next(
+                (c for c in ("quantity", "count", "amount") if c in inv_cols),
+                None,
+            )
+            if key_col and qty_col:
+                inv_rows = await conn.fetch(
+                    f"""
+                    SELECT s.emoji, s.price, inv.{qty_col} AS qty
+                    FROM user_inventory inv
+                    JOIN shop_items s ON s.item_key = inv.{key_col}::TEXT
+                    WHERE inv.user_id = $1 AND inv.{qty_col} > 0
+                    ORDER BY s.price ASC
+                    """,
+                    uid,
+                )
     except Exception as e:
         print(f"[SUDANSHIP] wallet db error: {e}")
         await safe_reply(interaction, content="يا زول المحفظة فيها مشكلة في قاعدة البيانات حالياً، جرب بعد شوية.", ephemeral=True)
         return
 
-    bal = int(u["balance"]) if u else 0
     gifts_txt = "\n".join(f"{r['emoji']} | {int(r['price']):,} عملة (x{int(r['qty'])})" for r in inv_rows) if inv_rows else "ما عندك هدايا حالياً."
     embed = discord.Embed(title=interaction.user.display_name, color=discord.Color.gold())
     embed.set_thumbnail(url=interaction.user.display_avatar.url)
@@ -921,8 +998,14 @@ class BattleInviteView(discord.ui.View):
         assert bot.db is not None
         if not await safe_defer(interaction, ephemeral=True):
             return
+        uid = int(interaction.user.id)
         async with bot.db.acquire() as conn:
-            inv = await conn.fetchrow("SELECT * FROM battle_invites WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1")
+            inv = await conn.fetchrow(
+                "SELECT * FROM battle_invites WHERE status = 'pending' AND $1 = ANY(team_b) ORDER BY created_at DESC LIMIT 1",
+                uid,
+            )
+            if not inv:
+                inv = await conn.fetchrow("SELECT * FROM battle_invites WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1")
             if not inv:
                 await safe_reply(interaction, content="ما في دعوة معلقة.", ephemeral=True)
                 return
@@ -933,8 +1016,8 @@ class BattleInviteView(discord.ui.View):
                 await safe_reply(interaction, content="في جولة شغالة هسه، انتظر شوية.", ephemeral=True)
                 return
             accepted = [int(u) for u in inv["accepted_ids"]]
-            if int(interaction.user.id) not in accepted:
-                accepted.append(int(interaction.user.id))
+            if uid not in accepted:
+                accepted.append(uid)
             if not set(int(u) for u in inv["team_b"]).issubset(set(accepted)):
                 await conn.execute("UPDATE battle_invites SET accepted_ids = $2 WHERE invite_id = $1", str(inv["invite_id"]), accepted)
                 await safe_reply(interaction, content="تمام، سجلنا تأكيدك ومستنيين الباقي.", ephemeral=True)
@@ -950,8 +1033,14 @@ class BattleInviteView(discord.ui.View):
         assert bot.db is not None
         if not await safe_defer(interaction, ephemeral=True):
             return
+        uid = int(interaction.user.id)
         async with bot.db.acquire() as conn:
-            inv = await conn.fetchrow("SELECT * FROM battle_invites WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1")
+            inv = await conn.fetchrow(
+                "SELECT * FROM battle_invites WHERE status = 'pending' AND $1 = ANY(team_b) ORDER BY created_at DESC LIMIT 1",
+                uid,
+            )
+            if not inv:
+                inv = await conn.fetchrow("SELECT * FROM battle_invites WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1")
             if not inv:
                 await safe_reply(interaction, content="ما في دعوة معلقة.", ephemeral=True)
                 return
@@ -1146,6 +1235,8 @@ class ActiveBattleView(discord.ui.View):
         if not interaction.guild or interaction.guild.id not in bot.active_battles:
             await safe_reply(interaction, content="الجولة خلصت، قفلنا الهدايا.", ephemeral=True)
             return
+        if not await safe_defer(interaction, ephemeral=True):
+            return
         battle = bot.active_battles[interaction.guild.id]
         async with bot.db.acquire() as conn:
             rows = await conn.fetch(
@@ -1201,6 +1292,8 @@ class InventoryGiftSelectView(discord.ui.View):
 
     async def _try_send(self, interaction: discord.Interaction) -> None:
         assert interaction.guild is not None and bot.db is not None
+        if not await safe_defer(interaction, ephemeral=True):
+            return
         battle = bot.active_battles.get(interaction.guild.id)
         if not battle:
             await safe_reply(interaction, content="الجولة خلصت، قفلنا الهدايا.", ephemeral=True)
@@ -1312,6 +1405,8 @@ class AdminChargeModal(discord.ui.Modal, title="شحن أو خصم رصيد"):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not interaction.guild:
             return
+        if not await safe_defer(interaction, ephemeral=True):
+            return
         try:
             uid = parse_user_id_loose(self.user_id.value)
             amt = parse_int_loose(self.amount.value)
@@ -1327,6 +1422,8 @@ class AdminResetModal(discord.ui.Modal, title="تصفير رصيد ومخزون 
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         assert bot.db is not None and interaction.guild is not None
+        if not await safe_defer(interaction, ephemeral=True):
+            return
         try:
             uid = parse_user_id_loose(self.user_id.value)
         except ValueError:
@@ -1346,6 +1443,8 @@ class AdminDurationModal(discord.ui.Modal, title="تحديد مدة الجولا
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not interaction.guild:
             return
+        if not await safe_defer(interaction, ephemeral=True):
+            return
         try:
             mins = parse_int_loose(self.minutes.value)
             if mins < 1 or mins > 120:
@@ -1364,24 +1463,29 @@ class AdminAddGiftModal(discord.ui.Modal, title="إضافة أو تحديث هد
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         assert bot.db is not None
+        if not await safe_defer(interaction, ephemeral=True):
+            return
         try:
             price_val = parse_int_loose(self.price.value)
         except ValueError:
             await safe_reply(interaction, content="السعر لازم يكون رقم.", ephemeral=True)
             return
-        key = f"custom_{abs(hash(self.emoji.value.strip())) % 100000}"
+        emoji_clean = self.emoji.value.strip()
+        name_clean = self.name.value.strip()
+        digest = hashlib.sha256(emoji_clean.encode("utf-8")).hexdigest()[:8]
+        key = f"custom_{digest}"
         async with bot.db.acquire() as conn:
             await conn.execute(
                 "INSERT INTO shop_items (item_key, emoji, name, price, active, sort_order) VALUES ($1, $2, $3, $4, TRUE, 99) ON CONFLICT (item_key) DO UPDATE SET name = EXCLUDED.name, price = EXCLUDED.price, active = TRUE",
                 key,
-                self.emoji.value.strip(),
-                self.name.value.strip(),
+                emoji_clean,
+                name_clean,
                 price_val,
             )
         if interaction.guild:
             await refresh_shop_message(interaction.guild)
-            await send_unified_log(interaction.guild.id, "✨ تحديث المتجر", f"أضفنا/حدثنا الهدية {self.emoji.value.strip()} **{self.name.value.strip()}** بسعر `{price_val:,}`.", shop=True)
-        await safe_reply(interaction, content=f"حفظنا الهدية {self.emoji.value.strip()} | {price_val:,} عملة وحدثنا المتجر ✅", ephemeral=True)
+            await send_unified_log(interaction.guild.id, "✨ تحديث المتجر", f"أضفنا/حدثنا الهدية {emoji_clean} **{name_clean}** بسعر `{price_val:,}`.", shop=True)
+        await safe_reply(interaction, content=f"حفظنا الهدية {emoji_clean} | {price_val:,} عملة وحدثنا المتجر ✅", ephemeral=True)
 
 
 class AdminPanelView(discord.ui.View):
@@ -1417,6 +1521,8 @@ class AdminPanelView(discord.ui.View):
     @discord.ui.button(label="إنهاء الجولة", style=discord.ButtonStyle.secondary, custom_id="sdn_adm_stop_battle")
     async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await self._check_admin(interaction) or not interaction.guild:
+            return
+        if not await safe_defer(interaction, ephemeral=True):
             return
         res = await finish_battle(interaction.guild.id, forced=True)
         await safe_reply(interaction, content="نهينا الجولة ✅" if res else "ما في جولة شغالة.", ephemeral=True)
