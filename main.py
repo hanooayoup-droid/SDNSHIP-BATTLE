@@ -192,6 +192,37 @@ async def init_db(pool: asyncpg.Pool) -> None:
             """
         )
 
+        # Upgrade legacy shop_items schema if item_key is missing
+        await conn.execute(
+            """
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = 'public' AND table_name = 'shop_items'
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'shop_items' AND column_name = 'item_key'
+                ) THEN
+                    DROP TABLE shop_items CASCADE;
+                END IF;
+            END $$;
+            """
+        )
+
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shop_items (
+                item_key TEXT PRIMARY KEY,
+                emoji TEXT NOT NULL,
+                name TEXT NOT NULL,
+                price BIGINT NOT NULL,
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                sort_order INT NOT NULL DEFAULT 0
+            );
+            """
+        )
+
         for idx, (key, emoji, name, price) in enumerate(DEFAULT_GIFTS):
             await conn.execute(
                 """
