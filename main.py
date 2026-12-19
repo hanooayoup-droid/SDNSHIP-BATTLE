@@ -11,7 +11,7 @@ from typing import Dict, List, Optional, Tuple
 import asyncpg
 import discord
 from discord.ext import commands, tasks
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 PREFIX = "&"
 DEFAULT_BATTLE_DURATION = 300
@@ -65,6 +65,13 @@ def parse_user_id_loose(raw: str) -> int:
     return int(cleaned)
 
 
+def sanitize_display_name(name: str, max_len: int = 20) -> str:
+    cleaned = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", name or "").strip()
+    if not cleaned:
+        return "Member"
+    return cleaned[:max_len]
+
+
 async def safe_defer(interaction: discord.Interaction, ephemeral: bool = True) -> bool:
     if interaction.response.is_done():
         return True
@@ -95,6 +102,14 @@ class SudanshipBot(commands.Bot):
         self.voice_join_times: Dict[Tuple[int, int], float] = {}
         self.asset_paths: Dict[str, str] = {}
         self.views_registered = False
+        self._battle_locks: Dict[int, asyncio.Lock] = {}
+
+    def get_battle_lock(self, guild_id: int) -> asyncio.Lock:
+        lock = self._battle_locks.get(int(guild_id))
+        if lock is None:
+            lock = asyncio.Lock()
+            self._battle_locks[int(guild_id)] = lock
+        return lock
 
     async def setup_hook(self) -> None:
         dsn = os.getenv("DATABASE_URL", "").strip()
@@ -104,6 +119,7 @@ class SudanshipBot(commands.Bot):
         self.db = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=10)
         await init_db(self.db)
         self.asset_paths = discover_assets()
+        print(f"[SUDANSHIP] Discovered assets: {self.asset_paths}")
 
         if not self.views_registered:
             self.add_view(BattlePanelView())
@@ -171,9 +187,18 @@ def discover_assets() -> Dict[str, str]:
 
 def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
+    for folder in [".", "assets", "fonts"]:
+        if os.path.isdir(folder):
+            for root, _, files in os.walk(folder):
+                for f in files:
+                    fl = f.lower()
+                    if fl.endswith((".ttf", ".otf")) and ("arabic" in fl or "noto" in fl or "dejavu" in fl or "sans" in fl):
+                        candidates.insert(0, os.path.join(root, f))
     for p in candidates:
         if os.path.isfile(p):
             try:
@@ -188,17 +213,20 @@ def open_template(key: str, fallback_size: Tuple[int, int] = (1024, 1024)) -> Im
     if p and os.path.isfile(p):
         try:
             return Image.open(p).convert("RGBA")
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[SUDANSHIP] open_template error ({key}): {e}")
     return Image.new("RGBA", fallback_size, (26, 12, 10, 255))
 
 
 def make_circle_avatar(img_bytes: bytes, size: int) -> Image.Image:
-    avatar = Image.open(io.BytesIO(img_bytes)).convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+    avatar = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    fitted = ImageOps.fit(avatar, (size, size), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
     mask = Image.new("L", (size, size), 0)
     ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
     out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    out.paste(avatar, (0, 0), mask)
+    out.paste(fitted, (0, 0), mask)
+    border_draw = ImageDraw.Draw(out)
+    border_draw.ellipse((1, 1, size - 2, size - 2), outline=(255, 220, 140, 230), width=max(2, size // 36))
     return out
 
 
@@ -219,10 +247,43 @@ async def resolve_member(guild: discord.Guild, user_id: int) -> Optional[discord
 async def fetch_avatar_bytes(user: Optional[discord.abc.User]) -> Optional[bytes]:
     if not user:
         return None
-    try:
-        return await user.display_avatar.replace(size=256, format="png").read()
-    except Exception:
-        return None
+    for fmt in ("png", "jpg", "webp"):
+        try:
+            return await user.display_avatar.replace(size=256, format=fmt).read()
+        except Exception:
+            continue
+    return None
+
+
+def draw_red_name_bar(img: Image.Image, text: str, cx: int, top_y: int, font: ImageFont.ImageFont, max_width: int = 240) -> None:
+    draw = ImageDraw.Draw(img)
+    label = sanitize_display_name(text, 22)
+    bbox = draw.textbbox((0, 0), label, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    pad_x = max(14, int(font.size * 0.45))
+    pad_y = max(6, int(font.size * 0.22))
+    box_w = min(max_width, max(tw + pad_x * 2, 90))
+    box_h = th + pad_y * 2
+    x0 = int(cx - box_w / 2)
+    y0 = int(top_y)
+    x1 = x0 + box_w
+    y1 = y0 + box_h
+
+    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    radius = max(8, box_h // 3)
+    odraw.rounded_rectangle((x0, y0, x1, y1), radius=radius, fill=(185, 24, 38, 235), outline=(255, 195, 195, 210), width=2)
+    img.alpha_composite(overlay)
+
+    draw.text(
+        (int(cx - tw / 2), int(y0 + (box_h - th) / 2 - bbox[1])),
+        label,
+        font=font,
+        fill=(255, 255, 255, 255),
+        stroke_width=2,
+        stroke_fill=(60, 5, 10, 255),
+    )
 
 
 def draw_centered_text(draw: ImageDraw.ImageDraw, text: str, cx: int, ty: int, font: ImageFont.ImageFont) -> None:
@@ -243,18 +304,18 @@ async def render_battle_card(guild: discord.Guild, battle: dict) -> discord.File
     img = open_template("battle_duo" if is_duo else "battle_match", (1024, 1024))
     w, h = img.size
     draw = ImageDraw.Draw(img)
-    font_name = load_font(max(22, int(w * 0.032)), bold=True)
+    font_name = load_font(max(20, int(w * 0.028)), bold=True)
     font_score = load_font(max(34, int(w * 0.055)), bold=True)
 
     a, b = battle["team_a"], battle["team_b"]
     slots = (
-        [(a[0], int(w * 0.23), int(h * 0.45), int(w * 0.17)), (b[0], int(w * 0.77), int(h * 0.45), int(w * 0.17))]
+        [(a[0], int(w * 0.23), int(h * 0.44), int(w * 0.17)), (b[0], int(w * 0.77), int(h * 0.44), int(w * 0.17))]
         if not is_duo
         else [
-            (a[0], int(w * 0.13), int(h * 0.46), int(w * 0.12)),
-            (a[1] if len(a) > 1 else a[0], int(w * 0.30), int(h * 0.46), int(w * 0.12)),
-            (b[0], int(w * 0.70), int(h * 0.46), int(w * 0.12)),
-            (b[1] if len(b) > 1 else b[0], int(w * 0.87), int(h * 0.46), int(w * 0.12)),
+            (a[0], int(w * 0.13), int(h * 0.45), int(w * 0.12)),
+            (a[1] if len(a) > 1 else a[0], int(w * 0.30), int(h * 0.45), int(w * 0.12)),
+            (b[0], int(w * 0.70), int(h * 0.45), int(w * 0.12)),
+            (b[1] if len(b) > 1 else b[0], int(w * 0.87), int(h * 0.45), int(w * 0.12)),
         ]
     )
     for uid, cx, cy, diam in slots:
@@ -263,11 +324,12 @@ async def render_battle_card(guild: discord.Guild, battle: dict) -> discord.File
         if raw:
             circle = make_circle_avatar(raw, diam)
             img.paste(circle, (cx - diam // 2, cy - diam // 2), circle)
-        draw_centered_text(draw, (user.display_name if user else str(uid))[:14], cx, cy + diam // 2 + 12, font_name)
+        name = user.display_name if user else str(uid)
+        draw_red_name_bar(img, name, cx, cy + diam // 2 + 10, font_name, max_width=int(diam * 1.45))
 
     rem = max(0, int(battle["ends_at"] - time.time()))
     mins, secs = divmod(rem, 60)
-    draw_centered_text(draw, f"{battle['score_a']:,}  |  {mins:02d}:{secs:02d}  |  {battle['score_b']:,}", w // 2, int(h * 0.79), font_score)
+    draw_centered_text(draw, f"{battle['score_a']:,}  |  {mins:02d}:{secs:02d}  |  {battle['score_b']:,}", w // 2, int(h * 0.80), font_score)
     return image_to_file(img, "battle_live.jpg")
 
 
@@ -276,12 +338,12 @@ async def render_result_card(guild: discord.Guild, battle: dict, outcome: str, s
     img = open_template("battle_duo_winner" if is_duo else "battle_winner", (900, 1600))
     w, h = img.size
     draw = ImageDraw.Draw(img)
-    font_name = load_font(max(30, int(w * 0.042)), bold=True)
+    font_name = load_font(max(26, int(w * 0.036)), bold=True)
     font_total = load_font(max(46, int(w * 0.062)), bold=True)
 
     if outcome == "DRAW":
-        draw_centered_text(draw, "تعادل", w // 2, int(h * 0.28), font_total)
-        coords = [(int(w * 0.36), int(h * 0.41)), (int(w * 0.64), int(h * 0.41))]
+        draw_centered_text(draw, "تعادل", w // 2, int(h * 0.25), font_total)
+        coords = [(int(w * 0.35), int(h * 0.40)), (int(w * 0.65), int(h * 0.40))]
         diam = int(w * 0.21)
         participants = (battle["team_a"] + battle["team_b"])[:2]
         for idx, (cx, cy) in enumerate(coords):
@@ -291,7 +353,8 @@ async def render_result_card(guild: discord.Guild, battle: dict, outcome: str, s
             if raw:
                 circle = make_circle_avatar(raw, diam)
                 img.paste(circle, (cx - diam // 2, cy - diam // 2), circle)
-            draw_centered_text(draw, (user.display_name if user else str(uid))[:14], cx, int(h * 0.58), font_name)
+            name = user.display_name if user else str(uid)
+            draw_red_name_bar(img, name, cx, cy + diam // 2 + 12, font_name, max_width=int(w * 0.34))
     else:
         winners = battle["team_a"] if outcome == "A" else battle["team_b"]
         if not is_duo:
@@ -299,13 +362,14 @@ async def render_result_card(guild: discord.Guild, battle: dict, outcome: str, s
             user = await resolve_member(guild, uid)
             raw = await fetch_avatar_bytes(user)
             diam = int(w * 0.25)
-            cx, cy = w // 2, int(h * 0.41)
+            cx, cy = w // 2, int(h * 0.40)
             if raw:
                 circle = make_circle_avatar(raw, diam)
                 img.paste(circle, (cx - diam // 2, cy - diam // 2), circle)
-            draw_centered_text(draw, (user.display_name if user else str(uid))[:18], cx, int(h * 0.56), font_name)
+            name = user.display_name if user else str(uid)
+            draw_red_name_bar(img, name, cx, cy + diam // 2 + 14, font_name, max_width=int(w * 0.56))
         else:
-            coords = [(int(w * 0.36), int(h * 0.41)), (int(w * 0.64), int(h * 0.41))]
+            coords = [(int(w * 0.35), int(h * 0.40)), (int(w * 0.65), int(h * 0.40))]
             diam = int(w * 0.21)
             for idx, (cx, cy) in enumerate(coords):
                 uid = int(winners[idx] if idx < len(winners) else winners[0])
@@ -314,9 +378,10 @@ async def render_result_card(guild: discord.Guild, battle: dict, outcome: str, s
                 if raw:
                     circle = make_circle_avatar(raw, diam)
                     img.paste(circle, (cx - diam // 2, cy - diam // 2), circle)
-                draw_centered_text(draw, (user.display_name if user else str(uid))[:14], cx, int(h * 0.58), font_name)
+                name = user.display_name if user else str(uid)
+                draw_red_name_bar(img, name, cx, cy + diam // 2 + 12, font_name, max_width=int(w * 0.34))
 
-    draw_centered_text(draw, f"{support_value:,}", w // 2, int(h * 0.75), font_total)
+    draw_centered_text(draw, f"{support_value:,}", w // 2, int(h * 0.76), font_total)
     return image_to_file(img, "battle_result.jpg")
 
 
@@ -324,7 +389,6 @@ async def render_leaderboard_card(guild: discord.Guild) -> discord.File:
     assert bot.db is not None
     img = open_template("leaderboard_panel", (900, 1800))
     w, h = img.size
-    draw = ImageDraw.Draw(img)
 
     specs = [
         ("wins", "فوز"),
@@ -351,8 +415,8 @@ async def render_leaderboard_card(guild: discord.Guild) -> discord.File:
             else:
                 rows.append(None)
 
-    font_val = load_font(max(24, int(w * 0.032)), bold=True)
-    diam = int(w * 0.11)
+    font_val = load_font(max(22, int(w * 0.030)), bold=True)
+    diam = int(w * 0.115)
     cx = int(w * 0.84)
     start_y, step_y = int(h * 0.365), int(h * 0.105)
 
@@ -366,8 +430,8 @@ async def render_leaderboard_card(guild: discord.Guild) -> discord.File:
         if raw:
             circle = make_circle_avatar(raw, diam)
             img.paste(circle, (cx - diam // 2, cy - diam // 2), circle)
-        name = (user.display_name if user else str(uid))[:12]
-        draw.text((int(w * 0.50), cy - 16), f"{name} • {int(r['v']):,} {specs[idx][1]}", font=font_val, fill=(255, 240, 200, 255))
+        name = user.display_name if user else str(uid)
+        draw_red_name_bar(img, f"{name} • {int(r['v']):,} {specs[idx][1]}", int(w * 0.50), cy - diam // 4, font_val, max_width=int(w * 0.52))
 
     return image_to_file(img, "leaderboard.jpg")
 
@@ -724,10 +788,13 @@ async def refresh_leaderboard_channel(guild: discord.Guild, target_channel: Opti
             await old_msg.delete()
         except Exception:
             pass
-    card = await render_leaderboard_card(guild)
-    msg = await ch.send(file=card)
-    await set_guild_field(guild.id, "leaderboard_channel_id", ch.id)
-    await set_guild_field(guild.id, "leaderboard_message_id", msg.id)
+    try:
+        card = await render_leaderboard_card(guild)
+        msg = await ch.send(file=card)
+        await set_guild_field(guild.id, "leaderboard_channel_id", ch.id)
+        await set_guild_field(guild.id, "leaderboard_message_id", msg.id)
+    except Exception as e:
+        print(f"[SUDANSHIP] refresh_leaderboard_channel error: {e}")
 
 
 async def refresh_shop_message(guild: discord.Guild) -> None:
@@ -758,174 +825,202 @@ def find_battle_role_mention(guild: discord.Guild) -> str:
 def resolve_announce_channel(guild: discord.Guild, cfg: dict, fallback: Optional[discord.abc.Messageable]) -> Optional[discord.abc.Messageable]:
     ch_id = cfg.get("battle_announce_channel_id")
     if ch_id:
-        ch = bot.get_channel(int(ch_id))
+        ch = bot.get_channel(int(ch_id)) or guild.get_channel(int(ch_id))
         if isinstance(ch, discord.TextChannel):
             return ch
     vs_ch = discord.utils.find(lambda c: isinstance(c, discord.TextChannel) and c.name.lower() == "vs", guild.channels)
     return vs_ch or fallback
 
 
-async def start_battle_now(guild: discord.Guild, fallback_channel: Optional[discord.abc.Messageable], mode: str, team_a: List[int], team_b: List[int]) -> dict:
+async def start_battle_now(guild: discord.Guild, fallback_channel: Optional[discord.abc.Messageable], mode: str, team_a: List[int], team_b: List[int]) -> Optional[dict]:
     assert bot.db is not None
-    cfg = await get_guild_config(guild.id)
-    duration = int(cfg.get("battle_duration_sec") or DEFAULT_BATTLE_DURATION)
-    ends_at = time.time() + duration
-    battle_id = f"BTL-{int(time.time())}-{random.randint(100, 999)}"
-    channel = resolve_announce_channel(guild, cfg, fallback_channel)
+    lock = bot.get_battle_lock(guild.id)
+    async with lock:
+        cfg = await get_guild_config(guild.id)
+        duration = int(cfg.get("battle_duration_sec") or DEFAULT_BATTLE_DURATION)
+        ends_at = time.time() + duration
+        battle_id = f"BTL-{int(time.time())}-{random.randint(100, 999)}"
+        channel = resolve_announce_channel(guild, cfg, fallback_channel)
 
-    team_a = [int(u) for u in team_a]
-    team_b = [int(u) for u in team_b]
+        team_a = [int(u) for u in team_a]
+        team_b = [int(u) for u in team_b]
 
-    battle = {
-        "battle_id": battle_id,
-        "guild_id": int(guild.id),
-        "channel_id": int(getattr(channel, "id", 0)),
-        "message_id": None,
-        "mode": str(mode),
-        "team_a": team_a,
-        "team_b": team_b,
-        "score_a": 0,
-        "score_b": 0,
-        "reward_claimed": False,
-        "ends_at": ends_at,
-    }
-    async with bot.db.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO battles (battle_id, guild_id, channel_id, mode, team_a, team_b, ends_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            battle_id,
-            int(guild.id),
-            int(battle["channel_id"]),
-            str(mode),
-            team_a,
-            team_b,
-            float(ends_at),
-        )
+        battle = {
+            "battle_id": battle_id,
+            "guild_id": int(guild.id),
+            "channel_id": int(getattr(channel, "id", 0)),
+            "message_id": None,
+            "mode": str(mode),
+            "team_a": team_a,
+            "team_b": team_b,
+            "score_a": 0,
+            "score_b": 0,
+            "reward_claimed": False,
+            "ends_at": ends_at,
+        }
+        try:
+            async with bot.db.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO battles (battle_id, guild_id, channel_id, mode, team_a, team_b, ends_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    battle_id,
+                    int(guild.id),
+                    int(battle["channel_id"]),
+                    str(mode),
+                    team_a,
+                    team_b,
+                    float(ends_at),
+                )
+                for uid in set(team_a + team_b):
+                    await ensure_user(conn, uid)
+                    await conn.execute("UPDATE users SET battles_played = battles_played + 1 WHERE user_id = $1", uid)
+        except Exception as e:
+            print(f"[SUDANSHIP] start_battle_now db error: {e}")
+            traceback.print_exc()
+            return None
+
+        bot.active_battles[guild.id] = battle
         for uid in set(team_a + team_b):
-            await ensure_user(conn, uid)
-            await conn.execute("UPDATE users SET battles_played = battles_played + 1 WHERE user_id = $1", uid)
+            bot.busy_players[uid] = guild.id
 
-    bot.active_battles[guild.id] = battle
-    for uid in set(team_a + team_b):
-        bot.busy_players[uid] = guild.id
+        a_txt = " ".join(f"<@{u}>" for u in team_a)
+        b_txt = " ".join(f"<@{u}>" for u in team_b)
+        role_mention = find_battle_role_mention(guild)
+        header = (
+            f"مواجهة ثنائية {a_txt} VS {b_txt} الآن 🔥\n{role_mention}"
+            if mode == "duo"
+            else f"مواجهة بين {a_txt} VS {b_txt} نشوف منو الفائز 🔥\n{role_mention}"
+        )
 
-    a_txt = " ".join(f"<@{u}>" for u in team_a)
-    b_txt = " ".join(f"<@{u}>" for u in team_b)
-    role_mention = find_battle_role_mention(guild)
-    header = f"مواجهة ثنائية {a_txt} VS {b_txt} الآن 🔥\n{role_mention}" if mode == "duo" else f"مواجهة بين {a_txt} VS {b_txt} نشوف منو الفائز 🔥\n{role_mention}"
-    card = await render_battle_card(guild, battle)
-    if channel:
-        msg = await channel.send(content=header, file=card, view=ActiveBattleView())
-        battle["message_id"] = int(msg.id)
-        async with bot.db.acquire() as conn:
-            await conn.execute("UPDATE battles SET message_id = $1 WHERE battle_id = $2", int(msg.id), battle_id)
-    return battle
+        if channel:
+            try:
+                card = await render_battle_card(guild, battle)
+                msg = await channel.send(content=header, file=card, view=ActiveBattleView())
+            except Exception as e:
+                print(f"[SUDANSHIP] battle card send error, falling back to text: {e}")
+                msg = await channel.send(content=header, view=ActiveBattleView())
+            battle["message_id"] = int(msg.id)
+            try:
+                async with bot.db.acquire() as conn:
+                    await conn.execute("UPDATE battles SET message_id = $1 WHERE battle_id = $2", int(msg.id), battle_id)
+            except Exception as e:
+                print(f"[SUDANSHIP] battle message_id update error: {e}")
+        else:
+            print(f"[SUDANSHIP] No announce channel found for guild {guild.id}")
+        return battle
 
 
 async def finish_battle(guild_id: int, forced: bool = False) -> Optional[str]:
     assert bot.db is not None
     gid = int(guild_id)
-    battle = bot.active_battles.pop(gid, None)
-    if not battle:
-        return None
-    for uid in set(battle["team_a"] + battle["team_b"]):
-        bot.busy_players.pop(int(uid), None)
+    lock = bot.get_battle_lock(gid)
+    async with lock:
+        battle = bot.active_battles.pop(gid, None)
+        if not battle:
+            return None
+        for uid in set(battle["team_a"] + battle["team_b"]):
+            bot.busy_players.pop(int(uid), None)
 
-    battle_id = str(battle["battle_id"])
-    sa, sb = int(battle["score_a"]), int(battle["score_b"])
-    if sa == sb:
-        outcome = "DRAW"
-        reward = 0
-    elif sa > sb:
-        outcome = "A"
-        reward = sa
-    else:
-        outcome = "B"
-        reward = sb
+        battle_id = str(battle["battle_id"])
+        sa, sb = int(battle["score_a"]), int(battle["score_b"])
+        if sa == sb:
+            outcome = "DRAW"
+            reward = 0
+        elif sa > sb:
+            outcome = "A"
+            reward = sa
+        else:
+            outcome = "B"
+            reward = sb
 
-    async with bot.db.acquire() as conn:
-        async with conn.transaction():
-            row = await conn.fetchrow("SELECT reward_claimed FROM battles WHERE battle_id = $1", battle_id)
-            already_claimed = bool(row["reward_claimed"]) if row else False
-            claim_now = (outcome != "DRAW") and (not already_claimed) and (reward > 0)
+        async with bot.db.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow("SELECT reward_claimed FROM battles WHERE battle_id = $1", battle_id)
+                already_claimed = bool(row["reward_claimed"]) if row else False
+                claim_now = (outcome != "DRAW") and (not already_claimed) and (reward > 0)
 
-            await conn.execute(
-                "UPDATE battles SET status = 'finished', score_a = $2, score_b = $3, reward_claimed = $4 WHERE battle_id = $1",
-                battle_id,
-                sa,
-                sb,
-                bool(already_claimed or claim_now),
-            )
-            if outcome == "DRAW":
-                for uid in set(battle["team_a"] + battle["team_b"]):
-                    await ensure_user(conn, int(uid))
-                    await conn.execute("UPDATE users SET draws = draws + 1 WHERE user_id = $1", int(uid))
-            else:
-                winners = [int(u) for u in (battle["team_a"] if outcome == "A" else battle["team_b"])]
-                for uid in winners:
-                    await ensure_user(conn, uid)
-                    await conn.execute("UPDATE users SET wins = wins + 1 WHERE user_id = $1", uid)
-                if claim_now:
-                    per_winner = max(1, reward // len(winners))
+                await conn.execute(
+                    "UPDATE battles SET status = 'finished', score_a = $2, score_b = $3, reward_claimed = $4 WHERE battle_id = $1",
+                    battle_id,
+                    sa,
+                    sb,
+                    bool(already_claimed or claim_now),
+                )
+                if outcome == "DRAW":
+                    for uid in set(battle["team_a"] + battle["team_b"]):
+                        await ensure_user(conn, int(uid))
+                        await conn.execute("UPDATE users SET draws = draws + 1 WHERE user_id = $1", int(uid))
+                else:
+                    winners = [int(u) for u in (battle["team_a"] if outcome == "A" else battle["team_b"])]
                     for uid in winners:
-                        await conn.execute(
-                            "UPDATE users SET balance = balance + $2, total_rewards = total_rewards + $2, weekly_score = weekly_score + $2 WHERE user_id = $1",
-                            uid,
-                            per_winner,
-                        )
-                        await conn.execute(
-                            "INSERT INTO ledger (guild_id, actor_id, target_id, entry_type, amount, details) VALUES ($1, NULL, $2, 'BATTLE_REWARD', $3, $4)",
-                            gid,
-                            uid,
-                            per_winner,
-                            f"مكافأة دعم الفوز في {battle_id}",
-                        )
+                        await ensure_user(conn, uid)
+                        await conn.execute("UPDATE users SET wins = wins + 1 WHERE user_id = $1", uid)
+                    if claim_now:
+                        per_winner = max(1, reward // len(winners))
+                        for uid in winners:
+                            await conn.execute(
+                                "UPDATE users SET balance = balance + $2, total_rewards = total_rewards + $2, weekly_score = weekly_score + $2 WHERE user_id = $1",
+                                uid,
+                                per_winner,
+                            )
+                            await conn.execute(
+                                "INSERT INTO ledger (guild_id, actor_id, target_id, entry_type, amount, details) VALUES ($1, NULL, $2, 'BATTLE_REWARD', $3, $4)",
+                                gid,
+                                uid,
+                                per_winner,
+                                f"مكافأة دعم الفوز في {battle_id}",
+                            )
 
-            await conn.execute(
-                "INSERT INTO battle_history (guild_id, battle_id, mode, team_a, team_b, score_a, score_b, outcome, reward_amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                gid,
-                battle_id,
-                str(battle["mode"]),
-                [int(u) for u in battle["team_a"]],
-                [int(u) for u in battle["team_b"]],
-                sa,
-                sb,
-                outcome,
-                int(reward if claim_now else 0),
-            )
+                await conn.execute(
+                    "INSERT INTO battle_history (guild_id, battle_id, mode, team_a, team_b, score_a, score_b, outcome, reward_amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    gid,
+                    battle_id,
+                    str(battle["mode"]),
+                    [int(u) for u in battle["team_a"]],
+                    [int(u) for u in battle["team_b"]],
+                    sa,
+                    sb,
+                    outcome,
+                    int(reward if claim_now else 0),
+                )
 
-    guild = bot.get_guild(gid)
-    if guild:
-        cfg = await get_guild_config(gid)
-        ch = resolve_announce_channel(guild, cfg, None)
-        if isinstance(ch, discord.TextChannel):
-            card = await render_result_card(guild, battle, outcome, reward)
-            if outcome == "DRAW":
-                p_txt = " ".join(f"<@{u}>" for u in set(battle["team_a"] + battle["team_b"]))
-                await ch.send(content=f"تعادل {p_txt} — لا توجد مكافأة فائز.", file=card)
-            else:
-                winners = battle["team_a"] if outcome == "A" else battle["team_b"]
-                w_txt = " ".join(f"(<@{u}>)🏆" for u in winners)
-                tag = " (إنهاء إداري)" if forced else ""
-                await ch.send(content=f"الفائز {w_txt}{tag} | الدعم: `{reward:,}`", file=card)
-
-        hist_ch_id = cfg.get("history_log_channel_id")
-        if hist_ch_id:
-            hch = bot.get_channel(int(hist_ch_id))
-            if isinstance(hch, discord.TextChannel):
-                a_txt = " ".join(f"<@{u}>" for u in battle["team_a"])
-                b_txt = " ".join(f"<@{u}>" for u in battle["team_b"])
-                outcome_ar = "تعادل" if outcome == "DRAW" else f"فوز الفريق {outcome}"
-                emb = discord.Embed(title=f"📜 نتيجة مواجهة `{battle_id}`", color=discord.Color.gold())
-                emb.add_field(name="النتيجة", value=outcome_ar, inline=True)
-                emb.add_field(name="الدعم", value=f"`{reward:,}`", inline=True)
-                emb.add_field(name="الأطراف", value=f"{a_txt} (`{sa:,}`) VS {b_txt} (`{sb:,}`)", inline=False)
+        guild = bot.get_guild(gid)
+        if guild:
+            cfg = await get_guild_config(gid)
+            ch = resolve_announce_channel(guild, cfg, bot.get_channel(int(battle.get("channel_id") or 0)))
+            if isinstance(ch, discord.TextChannel):
+                if outcome == "DRAW":
+                    p_txt = " ".join(f"<@{u}>" for u in set(battle["team_a"] + battle["team_b"]))
+                    msg_txt = f"تعادل {p_txt} — لا توجد مكافأة فائز."
+                else:
+                    winners = battle["team_a"] if outcome == "A" else battle["team_b"]
+                    w_txt = " ".join(f"(<@{u}>)🏆" for u in winners)
+                    tag = " (إنهاء إداري)" if forced else ""
+                    msg_txt = f"الفائز {w_txt}{tag} | الدعم: `{reward:,}`"
                 try:
-                    await hch.send(embed=emb)
-                except Exception:
-                    pass
+                    card = await render_result_card(guild, battle, outcome, reward)
+                    await ch.send(content=msg_txt, file=card)
+                except Exception as e:
+                    print(f"[SUDANSHIP] result card send error, falling back to text: {e}")
+                    await ch.send(content=msg_txt)
 
-        await refresh_leaderboard_channel(guild)
-    return outcome
+            hist_ch_id = cfg.get("history_log_channel_id")
+            if hist_ch_id:
+                hch = bot.get_channel(int(hist_ch_id))
+                if isinstance(hch, discord.TextChannel):
+                    a_txt = " ".join(f"<@{u}>" for u in battle["team_a"])
+                    b_txt = " ".join(f"<@{u}>" for u in battle["team_b"])
+                    outcome_ar = "تعادل" if outcome == "DRAW" else f"فوز الفريق {outcome}"
+                    emb = discord.Embed(title=f"📜 نتيجة مواجهة `{battle_id}`", color=discord.Color.gold())
+                    emb.add_field(name="النتيجة", value=outcome_ar, inline=True)
+                    emb.add_field(name="الدعم", value=f"`{reward:,}`", inline=True)
+                    emb.add_field(name="الأطراف", value=f"{a_txt} (`{sa:,}`) VS {b_txt} (`{sb:,}`)", inline=False)
+                    try:
+                        await hch.send(embed=emb)
+                    except Exception:
+                        pass
+
+            await refresh_leaderboard_channel(guild)
+        return outcome
 
 
 async def restore_active_battles(client: SudanshipBot) -> None:
@@ -954,7 +1049,10 @@ async def restore_active_battles(client: SudanshipBot) -> None:
                 client.busy_players[int(uid)] = gid
         else:
             client.active_battles[gid] = b
-            await finish_battle(gid, forced=False)
+            try:
+                await finish_battle(gid, forced=False)
+            except Exception as e:
+                print(f"[SUDANSHIP] restore finish error ({gid}): {e}")
 
 
 # ==============================================================================
@@ -1008,7 +1106,7 @@ async def send_wallet_embed(interaction: discord.Interaction) -> None:
         return
 
     gifts_txt = "\n".join(f"{r['emoji']} | {int(r['price']):,} عملة (x{int(r['qty'])})" for r in inv_rows) if inv_rows else "ما عندك هدايا حالياً."
-    embed = discord.Embed(title=interaction.user.display_name, color=discord.Color.gold())
+    embed = discord.Embed(title=sanitize_display_name(interaction.user.display_name, 40), color=discord.Color.gold())
     embed.set_thumbnail(url=interaction.user.display_avatar.url)
     embed.add_field(name="عملاتك", value=f"{bal:,} عملات", inline=False)
     embed.add_field(name="الهدايا", value=gifts_txt, inline=False)
@@ -1169,7 +1267,7 @@ async def send_invite_notifications(interaction: discord.Interaction, team_a: Li
     challenger = interaction.user
     embed = discord.Embed(
         title="⚔️ دعوة مواجهة BATTLE",
-        description=f"**{challenger.display_name}** مناديك لمواجهة BATTLE هسه!",
+        description=f"**{sanitize_display_name(challenger.display_name, 30)}** مناديك لمواجهة BATTLE هسه!",
         color=discord.Color.dark_theme(),
     )
     embed.set_thumbnail(url=challenger.display_avatar.url)
@@ -1287,7 +1385,7 @@ class ActiveBattleView(discord.ui.View):
         player_options = []
         for uid in players[:25]:
             member = interaction.guild.get_member(uid)
-            label = member.display_name if member else str(uid)
+            label = sanitize_display_name(member.display_name, 80) if member else str(uid)
             player_options.append(discord.SelectOption(label=label[:100], value=str(uid)))
         await safe_reply(
             interaction,
@@ -1428,7 +1526,7 @@ class ShopPanelView(discord.ui.View):
         return callback
 
 
-class AdminChargeModal(discord.ui.Modal, title="شحن أو خصم رصيد"):
+class AdminChargeModal(discord.ui.Modal, title="شحن أو خصم رصيد المحفظة"):
     user_id = discord.ui.TextInput(label="العضو (ID أو منشن)", required=True)
     amount = discord.ui.TextInput(label="المبلغ (مثال: 50000 أو -1000)", required=True)
 
@@ -1443,8 +1541,8 @@ class AdminChargeModal(discord.ui.Modal, title="شحن أو خصم رصيد"):
         except ValueError:
             await safe_reply(interaction, content="اكتب ID صح ورقم صح.", ephemeral=True)
             return
-        new_bal = await add_coins(uid, amt, "ADMIN_CHARGE", guild_id=interaction.guild.id, actor_id=interaction.user.id, details="شحن إداري", count_as_reward=amt > 0)
-        await safe_reply(interaction, content=f"تم الشحن لـ <@{uid}> ✅ رصيدو هسه: `{new_bal:,}`.", ephemeral=True)
+        new_bal = await add_coins(uid, amt, "ADMIN_CHARGE", guild_id=interaction.guild.id, actor_id=interaction.user.id, details="شحن إداري للمحفظة", count_as_reward=amt > 0)
+        await safe_reply(interaction, content=f"تم شحن محفظة <@{uid}> ✅ رصيدو هسه: `{new_bal:,}` عملة.", ephemeral=True)
 
 
 class AdminResetModal(discord.ui.Modal, title="تصفير رصيد ومخزون عضو"):
@@ -1565,12 +1663,13 @@ class AdminPanelView(discord.ui.View):
 @tasks.loop(seconds=5)
 async def battle_tick() -> None:
     now = time.time()
-    expired = [gid for gid, b in bot.active_battles.items() if now >= b["ends_at"]]
+    expired = [gid for gid, b in list(bot.active_battles.items()) if now >= float(b["ends_at"])]
     for gid in expired:
         try:
             await finish_battle(gid, forced=False)
         except Exception as e:
             print(f"[SUDANSHIP] battle_tick error ({gid}): {e}")
+            traceback.print_exc()
 
 
 @tasks.loop(minutes=1)
@@ -1734,7 +1833,7 @@ async def charge_cmd(ctx: commands.Context, member: discord.Member, amount: str,
         await ctx.send("المبلغ لازم يكون رقم صحيح.")
         return
     new_bal = await add_coins(member.id, amt, "ADMIN_CHARGE", guild_id=ctx.guild.id, actor_id=ctx.author.id, details=reason, count_as_reward=amt > 0)
-    await ctx.send(f"شحنّا لـ {member.mention} `{amt:+,}` ✅ رصيدو هسه: `{new_bal:,}`.")
+    await ctx.send(f"شحنّا محفظة {member.mention} `{amt:+,}` ✅ رصيدو هسه: `{new_bal:,}` عملة.")
 
 
 if __name__ == "__main__":
