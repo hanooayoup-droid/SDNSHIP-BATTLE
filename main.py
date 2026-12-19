@@ -271,8 +271,9 @@ def draw_red_name_bar(img: Image.Image, text: str, cx: int, top_y: int, font: Im
     bbox = draw.textbbox((0, 0), label, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
-    pad_x = max(14, int(getattr(font, "size", 24) * 0.45))
-    pad_y = max(6, int(getattr(font, "size", 24) * 0.22))
+    font_size = getattr(font, "size", 24)
+    pad_x = max(14, int(font_size * 0.45))
+    pad_y = max(6, int(font_size * 0.22))
     box_w = min(max_width, max(tw + pad_x * 2, 90))
     box_h = th + pad_y * 2
     x0 = int(cx - box_w / 2)
@@ -447,7 +448,7 @@ async def render_leaderboard_card(guild: discord.Guild) -> discord.File:
 
 
 # ==============================================================================
-# Database (with automatic legacy schema migration & column recovery)
+# Database
 # ==============================================================================
 
 async def _column_type(conn: asyncpg.Connection, table: str, column: str) -> Optional[str]:
@@ -1838,15 +1839,54 @@ async def admin_cmd(ctx: commands.Context) -> None:
 
 @bot.command(name="شحن")
 @commands.has_permissions(administrator=True)
-async def charge_cmd(ctx: commands.Context, member: discord.Member, amount: str, *, reason: str = "شحن إداري") -> None:
+async def charge_cmd(
+    ctx: commands.Context,
+    member_or_kind: str,
+    member_or_amount: Optional[str] = None,
+    amount_or_reason: Optional[str] = None,
+    *,
+    reason: str = "شحن إداري",
+) -> None:
     assert ctx.guild is not None
-    try:
-        amt = parse_int_loose(amount)
-    except ValueError:
-        await ctx.send("المبلغ لازم يكون رقم صحيح.")
-        return
-    new_bal = await add_coins(member.id, amt, "ADMIN_CHARGE", guild_id=ctx.guild.id, actor_id=ctx.author.id, details=reason, count_as_reward=amt > 0)
-    await ctx.send(f"شحنّا محفظة {member.mention} `{amt:+,}` ✅ رصيدو هسه: `{new_bal:,}` عملة.")
+
+    if member_or_kind.strip() in {"عملات", "رصيد", "محفظة", "كوينز", "coins"}:
+        if not member_or_amount or not amount_or_reason:
+            await ctx.send("الاستخدام الصحيح: `&شحن عملات @العضو العدد [السبب]`")
+            return
+        try:
+            uid = parse_user_id_loose(member_or_amount)
+            amt = parse_int_loose(amount_or_reason)
+        except ValueError:
+            await ctx.send("تأكد من المنشن/الـ ID وعدد العملات.")
+            return
+        target_mention = f"<@{uid}>"
+        final_reason = reason or "شحن عملات إداري"
+    else:
+        if not member_or_amount:
+            await ctx.send("الاستخدام الصحيح: `&شحن عملات @العضو العدد` أو `&شحن @العضو العدد`")
+            return
+        try:
+            uid = parse_user_id_loose(member_or_kind)
+            amt = parse_int_loose(member_or_amount)
+        except ValueError:
+            await ctx.send("تأكد من المنشن/الـ ID وعدد العملات.")
+            return
+        target_mention = f"<@{uid}>"
+        extra = f" {amount_or_reason}".strip() if amount_or_reason else ""
+        final_reason = f"{extra} {reason}".strip() if extra else reason
+
+    new_bal = await add_coins(
+        uid,
+        amt,
+        "ADMIN_CHARGE",
+        guild_id=ctx.guild.id,
+        actor_id=ctx.author.id,
+        details=final_reason,
+        count_as_reward=amt > 0,
+    )
+    await ctx.send(
+        f"تم شحن محفظة {target_mention} `{amt:+,}` عملة ✅ — رصيدو الحالي (مواجهة/متجر): `{new_bal:,}`"
+    )
 
 
 if __name__ == "__main__":
