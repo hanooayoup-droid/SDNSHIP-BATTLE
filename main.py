@@ -783,6 +783,31 @@ async def add_coins(
     return new_bal
 
 
+async def reset_user_wallet(target_id: int, guild_id: Optional[int] = None, actor_id: Optional[int] = None) -> None:
+    assert bot.db is not None
+    tid = int(target_id)
+    async with bot.db.acquire() as conn:
+        async with conn.transaction():
+            await ensure_user(conn, tid)
+            await conn.execute(
+                "UPDATE users SET balance = 0, total_rewards = 0, weekly_score = 0, updated_at = NOW() WHERE user_id = $1",
+                tid,
+            )
+            await conn.execute("DELETE FROM user_inventory WHERE user_id = $1", tid)
+            await conn.execute(
+                "INSERT INTO ledger (guild_id, actor_id, target_id, entry_type, amount, details) VALUES ($1, $2, $3, 'ADMIN_RESET', 0, 'تصفير عملات ومخزون المحفظة')",
+                int(guild_id) if guild_id is not None else None,
+                int(actor_id) if actor_id is not None else None,
+                tid,
+            )
+    if guild_id:
+        await send_unified_log(
+            int(guild_id),
+            "🧹 تصفير محفظة",
+            f"تم تصفير عملات ومخزون <@{tid}> بواسطة <@{actor_id}>." if actor_id else f"تم تصفير عملات ومخزون <@{tid}>.",
+        )
+
+
 async def refresh_leaderboard_channel(guild: discord.Guild, target_channel: Optional[discord.TextChannel] = None) -> None:
     cfg = await get_guild_config(guild.id)
     ch = target_channel
@@ -1106,11 +1131,16 @@ async def send_wallet_embed(interaction: discord.Interaction) -> None:
             if key_col and qty_col:
                 inv_rows = await conn.fetch(
                     f"""
-                    SELECT s.emoji, s.price, inv.{qty_col} AS qty
+                    SELECT
+                        inv.{key_col}::TEXT AS item_key,
+                        COALESCE(s.emoji, '🎁') AS emoji,
+                        COALESCE(s.name, inv.{key_col}::TEXT) AS name,
+                        COALESCE(s.price, 0) AS price,
+                        inv.{qty_col} AS qty
                     FROM user_inventory inv
-                    JOIN shop_items s ON s.item_key = inv.{key_col}::TEXT
+                    LEFT JOIN shop_items s ON s.item_key = inv.{key_col}::TEXT
                     WHERE inv.user_id = $1 AND inv.{qty_col} > 0
-                    ORDER BY s.price ASC
+                    ORDER BY COALESCE(s.price, 0) ASC, name ASC
                     """,
                     uid,
                 )
@@ -1119,7 +1149,14 @@ async def send_wallet_embed(interaction: discord.Interaction) -> None:
         await safe_reply(interaction, content="يا زول المحفظة فيها مشكلة في قاعدة البيانات حالياً، جرب بعد شوية.", ephemeral=True)
         return
 
-    gifts_txt = "\n".join(f"{r['emoji']} | {int(r['price']):,} عملة (x{int(r['qty'])})" for r in inv_rows) if inv_rows else "ما عندك هدايا حالياً."
+    if inv_rows:
+        gifts_txt = "\n".join(
+            f"{r['emoji']} **{r['name']}** | `{int(r['price']):,}` عملة (x{int(r['qty'])})"
+            for r in inv_rows
+        )
+    else:
+        gifts_txt = "ما عندك هدايا حالياً."
+
     embed = discord.Embed(title=sanitize_display_name(interaction.user.display_name, 40), color=discord.Color.gold())
     embed.set_thumbnail(url=interaction.user.display_avatar.url)
     embed.add_field(name="عملاتك", value=f"{bal:,} عملات", inline=False)
@@ -1383,18 +1420,18 @@ class ActiveBattleView(discord.ui.View):
         async with bot.db.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT inv.item_key, inv.qty, s.emoji, s.name, s.price
+                SELECT inv.item_key, inv.qty, COALESCE(s.emoji, '🎁') AS emoji, COALESCE(s.name, inv.item_key) AS name, COALESCE(s.price, 0) AS price
                 FROM user_inventory inv
-                JOIN shop_items s ON s.item_key = inv.item_key
-                WHERE inv.user_id = $1 AND inv.qty > 0 AND s.active = TRUE
-                ORDER BY s.price ASC
+                LEFT JOIN shop_items s ON s.item_key = inv.item_key
+                WHERE inv.user_id = $1 AND inv.qty > 0 AND COALESCE(s.active, TRUE) = TRUE
+                ORDER BY COALESCE(s.price, 0) ASC
                 """,
                 int(interaction.user.id),
             )
         if not rows:
             await safe_reply(interaction, content="ما عندك هدايا في محفظتك هسه.", ephemeral=True)
             return
-        gift_options = [discord.SelectOption(label=f"{r['emoji']} | {int(r['price']):,} عملة (x{int(r['qty'])})", value=str(r["item_key"])) for r in rows[:25]]
+        gift_options = [discord.SelectOption(label=f"{r['emoji']} {r['name']} | {int(r['price']):,} (x{int(r['qty'])})"[:100], value=str(r["item_key"])) for r in rows[:25]]
         players = [int(uid) for uid in set(battle["team_a"] + battle["team_b"]) if int(uid) != int(interaction.user.id)]
         player_options = []
         for uid in players[:25]:
@@ -1462,9 +1499,9 @@ class InventoryGiftSelectView(discord.ui.View):
                     await safe_reply(interaction, content="ما عندك هدايا في محفظتك.", ephemeral=True)
                     return
                 item = await conn.fetchrow("SELECT emoji, name, price FROM shop_items WHERE item_key = $1", self.selected_item_key)
-                if not item:
-                    return
-                price = int(item["price"])
+                price = int(item["price"]) if item else 0
+                emoji = str(item["emoji"]) if item else "🎁"
+                name = str(item["name"]) if item else self.selected_item_key
                 await conn.execute("UPDATE user_inventory SET qty = qty - 1 WHERE user_id = $1 AND item_key = $2", uid, self.selected_item_key)
                 if target_team == "A":
                     battle["score_a"] += price
@@ -1479,9 +1516,9 @@ class InventoryGiftSelectView(discord.ui.View):
                     uid,
                     recipient,
                     price,
-                    f"{item['emoji']} {item['name']} في {battle['battle_id']}",
+                    f"{emoji} {name} في {battle['battle_id']}",
                 )
-        await send_unified_log(interaction.guild.id, "🎁 دعم مواجهة", f"<@{uid}> أرسل {item['emoji']} **{item['name']}** إلى <@{recipient}> (`{price:,}` عملة).", shop=True)
+        await send_unified_log(interaction.guild.id, "🎁 دعم مواجهة", f"<@{uid}> أرسل {emoji} **{name}** إلى <@{recipient}> (`{price:,}` عملة).", shop=True)
         await safe_reply(interaction, content=f"وصلت الهدية لـ <@{recipient}> ✅ وزدنا `{price:,}` دعم للفريق **{target_team}**.", ephemeral=True)
 
 
@@ -1518,10 +1555,10 @@ class ShopPanelView(discord.ui.View):
                     u = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", uid)
                     bal = int(u["balance"]) if u else 0
                     if bal < price:
-                        await safe_reply(interaction, content=f"عملاتك ما كافية (رصيدك: {bal:,}).", ephemeral=True)
+                        await safe_reply(interaction, content=f"عملاتك ما كافية (رصيدك: {bal:,} | سعر الهدية: {price:,}).", ephemeral=True)
                         return
                     new_bal = bal - price
-                    await conn.execute("UPDATE users SET balance = $2 WHERE user_id = $1", uid, new_bal)
+                    await conn.execute("UPDATE users SET balance = $2, updated_at = NOW() WHERE user_id = $1", uid, new_bal)
                     await conn.execute(
                         "INSERT INTO user_inventory (user_id, item_key, qty) VALUES ($1, $2, 1) ON CONFLICT (user_id, item_key) DO UPDATE SET qty = user_inventory.qty + 1",
                         uid,
@@ -1536,7 +1573,7 @@ class ShopPanelView(discord.ui.View):
                     )
             if interaction.guild:
                 await send_unified_log(interaction.guild.id, "🛒 شراء هدية", f"<@{uid}> اشترى {emoji} **{item['name']}** بسعر `{price:,}` عملة.", shop=True)
-            await safe_reply(interaction, content=f"تم الشراء ✅ ({emoji} | {price:,} عملة) — الباقي: {new_bal:,}", ephemeral=True)
+            await safe_reply(interaction, content=f"تم الشراء ✅ ({emoji} {item['name']} | {price:,} عملة) — الباقي: {new_bal:,}", ephemeral=True)
         return callback
 
 
@@ -1563,7 +1600,8 @@ class AdminResetModal(discord.ui.Modal, title="تصفير رصيد ومخزون 
     user_id = discord.ui.TextInput(label="العضو (ID أو منشن)", required=True)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        assert bot.db is not None and interaction.guild is not None
+        if not interaction.guild:
+            return
         if not await safe_defer(interaction, ephemeral=True):
             return
         try:
@@ -1571,11 +1609,7 @@ class AdminResetModal(discord.ui.Modal, title="تصفير رصيد ومخزون 
         except ValueError:
             await safe_reply(interaction, content="اكتب ID صح.", ephemeral=True)
             return
-        async with bot.db.acquire() as conn:
-            await ensure_user(conn, uid)
-            await conn.execute("UPDATE users SET balance = 0, total_rewards = 0, weekly_score = 0 WHERE user_id = $1", uid)
-            await conn.execute("DELETE FROM user_inventory WHERE user_id = $1", uid)
-        await send_unified_log(interaction.guild.id, "🧹 تصفير", f"تم تصفير <@{uid}> بواسطة <@{interaction.user.id}>.")
+        await reset_user_wallet(uid, guild_id=interaction.guild.id, actor_id=interaction.user.id)
         await safe_reply(interaction, content=f"صفّرنا <@{uid}> ✅", ephemeral=True)
 
 
@@ -1835,6 +1869,23 @@ async def edit_history_cmd(ctx: commands.Context, battle_id: str, outcome: str, 
 @commands.has_permissions(administrator=True)
 async def admin_cmd(ctx: commands.Context) -> None:
     await ctx.send(content="🛡️ **لوحة تحكم الإدارة — SUDANSHIP**", view=AdminPanelView())
+
+
+@bot.command(name="تصفير")
+@commands.has_permissions(administrator=True)
+async def reset_cmd(ctx: commands.Context, target_or_kind: str, member: Optional[str] = None) -> None:
+    assert ctx.guild is not None
+    raw_target = member if target_or_kind.strip() in {"عملات", "رصيد", "محفظة", "كوينز", "coins"} else target_or_kind
+    if not raw_target:
+        await ctx.send("الاستخدام الصحيح: `&تصفير @العضو` أو `&تصفير عملات @العضو`")
+        return
+    try:
+        uid = parse_user_id_loose(raw_target)
+    except ValueError:
+        await ctx.send("تأكد من منشن العضو أو الـ ID.")
+        return
+    await reset_user_wallet(uid, guild_id=ctx.guild.id, actor_id=ctx.author.id)
+    await ctx.send(f"تم تصفير عملات ومخزون <@{uid}> في المحفظة ✅")
 
 
 @bot.command(name="شحن")
