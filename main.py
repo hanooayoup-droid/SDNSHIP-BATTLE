@@ -121,7 +121,7 @@ class SudanshipBot(commands.Bot):
 bot = SudanshipBot()
 
 
-async def send_site_panel(channel: discord.abc.Messageable, panel_key: str, title: str, url: str) -> None:
+async def send_site_panel(channel: discord.abc.Messageable, site_num: int) -> None:
     banner = find_asset(
         ["website_banner.jpg", "1000263108.jpg"],
         ["website_banner", "website", "banner", "header"],
@@ -131,6 +131,17 @@ async def send_site_panel(channel: discord.abc.Messageable, panel_key: str, titl
         ["second", "site2", "promo", "web2"],
     )
 
+    if site_num == 2:
+        panel_key = "site2"
+        title = "🌐 الموقع الثاني — SUDANSHIP"
+        url = SITE_2_URL
+        chosen_img = second_img or banner
+    else:
+        panel_key = "site1"
+        title = "🌐 موقعنا للألعاب — SUDANSHIP"
+        url = SITE_1_URL
+        chosen_img = banner
+
     embed = discord.Embed(
         title=title,
         description=f"{url}\nدوس 🌐 لفتح كنترول الألعاب (Codenames / STG) والتسجيل.",
@@ -138,7 +149,6 @@ async def send_site_panel(channel: discord.abc.Messageable, panel_key: str, titl
     )
 
     files = []
-    chosen_img = banner if panel_key == "site1" else (second_img or banner)
     if chosen_img:
         files.append(discord.File(chosen_img, filename="panel.jpg"))
         embed.set_image(url="attachment://panel.jpg")
@@ -151,16 +161,25 @@ async def on_ready() -> None:
     print(f"[SUDANSHIP] Ready as {bot.user}")
 
 
+@bot.command(name="موقع")
+@commands.has_permissions(administrator=True)
+async def site_cmd(ctx: commands.Context, number: Optional[int] = 1) -> None:
+    if number not in (1, 2):
+        await ctx.send("استخدم `+موقع 1` أو `+موقع 2`.")
+        return
+    await send_site_panel(ctx.channel, number)
+
+
 @bot.command(name="موقع1")
 @commands.has_permissions(administrator=True)
-async def site1_cmd(ctx: commands.Context) -> None:
-    await send_site_panel(ctx.channel, "site1", "🌐 موقعنا للألعاب — SUDANSHIP", SITE_1_URL)
+async def site1_alias_cmd(ctx: commands.Context) -> None:
+    await send_site_panel(ctx.channel, 1)
 
 
 @bot.command(name="موقع2")
 @commands.has_permissions(administrator=True)
-async def site2_cmd(ctx: commands.Context) -> None:
-    await send_site_panel(ctx.channel, "site2", "🌐 الموقع الثاني — SUDANSHIP", SITE_2_URL)
+async def site2_alias_cmd(ctx: commands.Context) -> None:
+    await send_site_panel(ctx.channel, 2)
 
 
 if __name__ == "__main__":
